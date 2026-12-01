@@ -9,7 +9,7 @@ import tifffile as tiff  # type: ignore
 import napari  # type: ignore
 from magicgui import magicgui  # type: ignore
 from typing import Any
-from PyQt5.QtCore import QTimer, Qt  # type: ignore
+from PyQt5.QtCore import QEvent, QObject, QTimer, Qt  # type: ignore
 from PyQt5.QtGui import QIcon  # type: ignore
 from PyQt5.QtWidgets import (  # type: ignore
     QApplication, QMessageBox, QVBoxLayout, QHBoxLayout, QPushButton, QWidget,
@@ -1043,6 +1043,34 @@ def _record_viewer_renderer(viewer) -> None:
         log.info("viewer OpenGL renderer: %s (%s)", renderer, vendor)
 
 
+class _StopStepOnClose(QObject):
+    """Stop a running step when its viewer window is closed.
+
+    Closing the window used to skip the stop that Back to Project performs:
+    the step's thread kept running (or stayed blocked waiting for its worker
+    processes), the app quit underneath it -- "QThread: Destroyed while thread
+    is still running", a SIGABRT -- and the step's half-written artifact was
+    left on disk, where the next open read it as a finished step. Runs on the
+    Close event, while the window and the manager are still intact, the same
+    stop Back to Project uses: cancel the step, kill its worker processes,
+    delete its partial artifact, detach the thread so the quit-time cleanup
+    waits for it.
+    """
+
+    def __init__(self, gui_manager, parent=None):
+        super().__init__(parent)
+        self._gui_manager = gui_manager
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Close and self._gui_manager is not None:
+            lifecycle("viewer.close.stop_step")
+            try:
+                self._gui_manager._stop_worker_safely()
+            except Exception:
+                log.exception("Could not stop the running step on window close")
+        return False
+
+
 def _handle_napari_close() -> None:
     """Callback when Napari closes."""
     lifecycle("napari.destroyed", {"note": "qt window destroyed signal fired"})
@@ -1150,6 +1178,8 @@ def interactive_segmentation_with_config(selected_folder: str = None,
         control_panel, refresh_nav = build_segmentation_control_panel(
             viewer, gui_manager
         )
+        _close_stopper = _StopStepOnClose(gui_manager, qt_window)
+        qt_window.installEventFilter(_close_stopper)
 
         # Movie recorder (3D samples only: rotation or Z fly-through), a
         # section of the side panel.
