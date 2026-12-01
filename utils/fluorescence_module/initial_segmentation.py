@@ -10,6 +10,15 @@ from typing import Tuple, List, Dict, Any, Optional, Sequence, Union, Generator
 
 import numpy as np
 import zarr
+
+try:
+    from ..high_level_gui.long_paths import zarr_store
+except ImportError:  # flat layout (tests, tools)
+    try:
+        from long_paths import zarr_store
+    except ImportError:
+        def zarr_store(path, read_only=False):
+            return path
 import dask
 import dask.array as da
 import dask_image.ndmorph
@@ -1949,14 +1958,14 @@ def segment_cells_first_pass_raw(
         # Labelling geometry is pinned; only the thread count is budgeted.
         _nw = _dask_workers(_budget, ndim, "copy_int32")
         with dask.config.set(scheduler='threads', num_workers=_nw):
-            labeled_dask.to_zarr(os.path.join(lab_dir, 'l.zarr'), overwrite=True)
+            labeled_dask.to_zarr(zarr_store(os.path.join(lab_dir, 'l.zarr')), overwrite=True)
             num_feats = num_feats_dask.compute()
 
         if trace_max_gap > 0.0:
             # Trace-link BEFORE the size filter: write raw labels, reconnect
             # fragments broken by dim gaps, THEN apply the global size filter to
             # the merged labels. Memory-light throughout.
-            lz = zarr.open(os.path.join(lab_dir, 'l.zarr'), mode='r')
+            lz = zarr.open(zarr_store(os.path.join(lab_dir, 'l.zarr'), read_only=True), mode='r')
             _trav = _traversal_chunk_shape(_budget, volume.shape, ndim,
                                            "copy_int32", "label writeout")
             for rs, ws in tqdm(list(_get_chunk_slices(volume.shape, _trav)), desc="    Writing labels"):
@@ -2017,14 +2026,15 @@ def segment_cells_first_pass_raw(
                       f"(of {int((csz[1:] >= min_size_voxels).sum())} size-passing).")
             final_mm.flush()
         else:
-            d_lbl = da.from_zarr(os.path.join(lab_dir, 'l.zarr'))
+            _src = zarr_store(os.path.join(lab_dir, 'l.zarr'), read_only=True)
+            d_lbl = da.from_zarr(_src if isinstance(_src, str) else zarr.open_array(store=_src, mode='r'))
             counts, _ = da.histogram(d_lbl, bins=num_feats+1, range=[-0.5, num_feats+0.5])
             size_counts = counts.compute()[1:]
             size_ok = size_counts >= min_size_voxels
 
             # Hysteresis gate: keep only components containing a seed (high-sigma)
             # voxel. Streamed one z-slab at a time so full arrays never sit in RAM.
-            lz = zarr.open(os.path.join(lab_dir, 'l.zarr'), mode='r')
+            lz = zarr.open(zarr_store(os.path.join(lab_dir, 'l.zarr'), read_only=True), mode='r')
             keep = size_ok
             if seed_mm is not None:
                 shits = np.zeros(num_feats + 1, dtype=np.int64)
