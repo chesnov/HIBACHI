@@ -12,6 +12,7 @@ from typing import Dict, Any, List, Optional, Tuple, Union
 
 import numpy as np
 from .napari_shortcuts import shape_edit_block
+from .long_paths import extended
 # NOTE: skimage.draw.polygon used to be imported here for ROI masking. All
 # polygon rasterisation now goes through roi_sharing.polygon_mask /
 # rasterize_polygon_band, which bands its work instead of returning per-pixel
@@ -1933,7 +1934,7 @@ class DynamicGUIManager(QObject):
         self.roi_active = True
         self.active_roi_name = roi_name
         self.image_stack = cropped_image
-        self.processed_dir = roi_processed_dir
+        self.processed_dir = extended(roi_processed_dir)
         # Same migration as the full-image path: a region config saved before
         # the modes merged carries the legacy step keys too.
         self.config = self._migrate_config(roi_config)

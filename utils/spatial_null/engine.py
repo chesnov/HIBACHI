@@ -60,8 +60,21 @@ per-object boundary instead of N x M tree queries.
 from __future__ import annotations
 
 import os
-import glob
 import warnings
+
+try:
+    from ..high_level_gui.long_paths import extended, glob_in
+except ImportError:  # flat layout (tests, tools), or a package without it
+    try:
+        from long_paths import extended, glob_in
+    except ImportError:
+        import glob as _glob
+
+        def extended(path):
+            return path
+
+        def glob_in(folder, pattern):
+            return [os.path.join(folder, n) for n in _glob.glob(pattern, root_dir=folder)]
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -234,7 +247,7 @@ def _find_edge_mask(channel_sample_dir: str,
     except OSError:
         return None
     for name in entries:
-        full = os.path.join(channel_sample_dir, name)
+        full = extended(os.path.join(channel_sample_dir, name))
         if "_processed_" not in name or not os.path.isdir(full):
             continue
         # Skip ROI sessions: their masks are a different shape than the field.
@@ -245,7 +258,7 @@ def _find_edge_mask(channel_sample_dir: str,
             exact = os.path.join(full, f"{mode}_edge_mask.dat")
             if os.path.exists(exact):
                 return exact
-        hits = sorted(glob.glob(os.path.join(full, "*edge_mask*.dat")))
+        hits = sorted(glob_in(full, "*edge_mask*.dat"))
         if hits:
             return hits[0]
     return None

@@ -502,6 +502,8 @@ def _open_path(path: str) -> None:
     """Open a file/folder in the OS file manager (best-effort, no heavy deps)."""
     import subprocess
     import sys
+    from .long_paths import plain
+    path = plain(path)          # Explorer and the shell reject \\?\ paths
     try:
         if sys.platform == "darwin":
             subprocess.Popen(["open", path])

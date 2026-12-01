@@ -46,6 +46,15 @@ import copy
 import os
 from typing import Any, Dict, Optional
 
+try:
+    from ..high_level_gui.long_paths import extended as _extended
+except ImportError:  # flat layout (tests, tools)
+    try:
+        from long_paths import extended as _extended
+    except ImportError:
+        def _extended(path):
+            return path
+
 __all__ = ["normalise_config", "normalise_mode", "LEGACY_MODES", "UNIFIED_MODE",
            "processed_dir_name", "find_processed_dir",
            "config_basename", "find_config_path"]
@@ -122,9 +131,13 @@ def find_processed_dir(parent: str, basename: str, log=None) -> str:
     name). A fallback is logged when `log` is given: silently reading a legacy
     directory is fine, but it should be visible that it happened.
     """
+    # Returned in Windows extended-length form (see long_paths): results folders
+    # are where the deep paths are -- every artifact and temporary folder is
+    # built inside one -- and the sample name they repeat can push them past
+    # MAX_PATH. Project records keep their ordinary paths.
     unified = os.path.join(parent, processed_dir_name(basename))
     if os.path.isdir(unified):
-        return unified
+        return _extended(unified)
     for legacy_mode in LEGACY_MODES + _RETIRED_MODES:
         candidate = os.path.join(parent,
                                  f"{basename}_processed_{legacy_mode}")
@@ -132,8 +145,8 @@ def find_processed_dir(parent: str, basename: str, log=None) -> str:
             if log:
                 log(f"  [ConfigMigration] using legacy results directory "
                     f"{os.path.basename(candidate)} (not renamed)")
-            return candidate
-    return unified
+            return _extended(candidate)
+    return _extended(unified)
 
 
 def config_basename(mode: Any = UNIFIED_MODE) -> str:

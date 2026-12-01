@@ -46,7 +46,7 @@ another not would silently measure one of them against the other's geometry.
 
 from __future__ import annotations
 
-import glob
+from .long_paths import glob_in
 import os
 import shutil
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -342,13 +342,13 @@ def derived_paths(sample_dir: str, project_root: Optional[str] = None,
     """
     targets: List[str] = []
     for pattern in ("*_processed_*", "_display", "relational_preview_temp"):
-        targets.extend(sorted(glob.glob(os.path.join(sample_dir, pattern))))
+        targets.extend(sorted(glob_in(sample_dir, pattern)))
 
     if project_root and sample_name:
         analyses = os.path.join(project_root, "RELATIONAL_ANALYSIS")
         if os.path.isdir(analyses):
             targets.extend(sorted(
-                glob.glob(os.path.join(analyses, "*", sample_name))))
+                glob_in(analyses, os.path.join("*", sample_name))))
     # Deduplicate while keeping order: a pattern can match a path another
     # already did, and deleting twice would raise on the second attempt.
     return list(dict.fromkeys(targets))

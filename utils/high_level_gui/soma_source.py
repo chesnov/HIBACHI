@@ -159,10 +159,10 @@ def _artifact_in(directory: str,
     string that no longer exists, and an exact name would miss it and report
     the channel as unprocessed.
     """
-    import glob
+    from .long_paths import glob_in
 
     pattern = SOURCE_KINDS[normalise_kind(kind)][0]
-    matches = sorted(glob.glob(os.path.join(directory, pattern)))
+    matches = sorted(glob_in(directory, pattern))
     return matches[0] if matches else None
 
 
@@ -269,11 +269,11 @@ def configured_source(sample_dir: str) -> Optional[str]:
     Reads the parameter straight from the sample's own config, because that is
     where the decision lives and batch has no strategy instance to ask.
     """
-    import glob
+    from .long_paths import glob_in
 
     import yaml  # type: ignore
 
-    for path in sorted(glob.glob(os.path.join(sample_dir, "*.y*ml"))):
+    for path in sorted(glob_in(sample_dir, "*.y*ml")):
         try:
             with open(path) as handle:
                 config = yaml.safe_load(handle) or {}
