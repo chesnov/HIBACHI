@@ -1,10 +1,18 @@
+import multiprocessing as mp
+import os
+
+import numba
 import numpy as np
 from scipy import ndimage
 from scipy.spatial import cKDTree
 
 try:
+    from . import resource_budget
+    from .dim_utils import open_worker_memmap, worker_memmap_handle
     from .elongated_somas import SEED_UM, SIGMA_UM, _prepare
 except ImportError:
+    import resource_budget
+    from dim_utils import open_worker_memmap, worker_memmap_handle
     from elongated_somas import SEED_UM, SIGMA_UM, _prepare
 
 STEP_UM = 1.0
@@ -62,46 +70,123 @@ def _models(seedlab, idx, x, iv, hp, vdir):
     return out
 
 
-def _geometry(f, x, sa, lo=0, hi=None):
-    hi = len(f["P"]) if hi is None else hi
-    P, U, A1, B = f["P"][lo:hi], f["U"][lo:hi], f["A1"][lo:hi], f["B"][lo:hi]
-    if len(P) < 2:
-        lo, hi = max(0, lo - 1), min(len(f["P"]), hi + 1)
-        P, U, A1, B = f["P"][lo:hi], f["U"][lo:hi], f["A1"][lo:hi], f["B"][lo:hi]
-    seg = P[1:] - P[:-1]
-    l2 = np.maximum((seg ** 2).sum(1), 1e-12)
-    if len(seg) <= 8:
-        cs = np.broadcast_to(np.arange(len(seg)), (len(x), len(seg)))
-    else:
-        nn = cKDTree(P).query(x, k=2)[1]
-        cs = np.clip(np.stack([nn[:, 0] - 1, nn[:, 0], nn[:, 1] - 1, nn[:, 1]], 1), 0, len(seg) - 1)
-    tt = np.clip(np.einsum("nkj,nkj->nk", x[:, None, :] - P[cs], seg[cs]) / l2[cs], 0, 1)
-    near = P[cs] + tt[..., None] * seg[cs]
-    c = ((x[:, None, :] - near) ** 2).sum(2).argmin(1)
-    r = np.arange(len(x))
-    si = cs[r, c]
-    near = near[r, c][:, None, :]
-    tsel = tt[r, c]
-    ni = np.where(tsel < 0.5, si, si + 1)
-    u = U[ni].copy()
-    a1 = A1[ni].copy()
-    b = B[ni].copy()
-    g = x - near[:, 0]
-    e = np.zeros(len(x))
-    ends = ([(0, -U[0])] if lo == 0 else []) + ([(len(P) - 1, U[-1])] if hi == len(f["P"]) else [])
-    for end, out in ends:
-        m = (ni == end) & (((x - P[end]) @ out) > 0)
-        g[m] = x[m] - P[end]
-        e[m] = g[m] @ out
-        g[m] -= e[m][:, None] * out[None]
-        u[m] = out
-    a1 -= np.einsum("ij,ij->i", a1, u)[:, None] * u
-    a1 /= np.maximum(np.linalg.norm(a1, axis=1, keepdims=True), 1e-12)
-    a2 = np.cross(u, a1)
-    v1 = f["w1"] ** 2 + (e * sa) ** 2
-    v2 = f["w2"] ** 2 + (e * sa) ** 2
-    rho = np.einsum("ij,ij->i", g, a1) ** 2 / v1 + np.einsum("ij,ij->i", g, a2) ** 2 / v2
+@numba.njit(cache=True)
+def _near1(P, U, A1, B, x0, x1, x2, first_end, last_end):
+    k = P.shape[0]
+    best = np.inf
+    bs = 0
+    bt = 0.0
+    n0 = n1 = n2 = 0.0
+    for i in range(k - 1):
+        s0 = P[i + 1, 0] - P[i, 0]
+        s1 = P[i + 1, 1] - P[i, 1]
+        s2 = P[i + 1, 2] - P[i, 2]
+        l2 = max(s0 * s0 + s1 * s1 + s2 * s2, 1e-12)
+        t = ((x0 - P[i, 0]) * s0 + (x1 - P[i, 1]) * s1 + (x2 - P[i, 2]) * s2) / l2
+        t = min(max(t, 0.0), 1.0)
+        m0 = P[i, 0] + t * s0
+        m1 = P[i, 1] + t * s1
+        m2 = P[i, 2] + t * s2
+        d = (x0 - m0) ** 2 + (x1 - m1) ** 2 + (x2 - m2) ** 2
+        if d < best:
+            best = d
+            bs = i
+            bt = t
+            n0, n1, n2 = m0, m1, m2
+    ni = bs if bt < 0.5 else bs + 1
+    u0, u1, u2 = U[ni, 0], U[ni, 1], U[ni, 2]
+    a0, a1, a2 = A1[ni, 0], A1[ni, 1], A1[ni, 2]
+    b = B[ni]
+    g0, g1, g2 = x0 - n0, x1 - n1, x2 - n2
+    e = 0.0
+    if first_end and ni == 0:
+        o0, o1, o2 = -U[0, 0], -U[0, 1], -U[0, 2]
+        if (x0 - P[0, 0]) * o0 + (x1 - P[0, 1]) * o1 + (x2 - P[0, 2]) * o2 > 0:
+            g0, g1, g2 = x0 - P[0, 0], x1 - P[0, 1], x2 - P[0, 2]
+            e = g0 * o0 + g1 * o1 + g2 * o2
+            g0, g1, g2 = g0 - e * o0, g1 - e * o1, g2 - e * o2
+            u0, u1, u2 = o0, o1, o2
+    if last_end and ni == k - 1:
+        o0, o1, o2 = U[k - 1, 0], U[k - 1, 1], U[k - 1, 2]
+        if (x0 - P[k - 1, 0]) * o0 + (x1 - P[k - 1, 1]) * o1 + (x2 - P[k - 1, 2]) * o2 > 0:
+            g0, g1, g2 = x0 - P[k - 1, 0], x1 - P[k - 1, 1], x2 - P[k - 1, 2]
+            e = g0 * o0 + g1 * o1 + g2 * o2
+            g0, g1, g2 = g0 - e * o0, g1 - e * o1, g2 - e * o2
+            u0, u1, u2 = o0, o1, o2
+    c = a0 * u0 + a1 * u1 + a2 * u2
+    a0, a1, a2 = a0 - c * u0, a1 - c * u1, a2 - c * u2
+    nr = max(np.sqrt(a0 * a0 + a1 * a1 + a2 * a2), 1e-12)
+    a0, a1, a2 = a0 / nr, a1 / nr, a2 / nr
+    c0, c1, c2 = u1 * a2 - u2 * a1, u2 * a0 - u0 * a2, u0 * a1 - u1 * a0
+    return g0, g1, g2, e, u0, u1, u2, b, a0, a1, a2, c0, c1, c2
+
+
+@numba.njit(cache=True, parallel=True)
+def _geom_nb(P, U, A1, B, X, w1, w2, sa, first_end, last_end):
+    n = X.shape[0]
+    g = np.empty((n, 3))
+    e = np.empty(n)
+    u = np.empty((n, 3))
+    b = np.empty(n)
+    v1 = np.empty(n)
+    v2 = np.empty(n)
+    rho = np.empty(n)
+    a1 = np.empty((n, 3))
+    a2 = np.empty((n, 3))
+    for k in numba.prange(n):
+        r = _near1(P, U, A1, B, X[k, 0], X[k, 1], X[k, 2], first_end, last_end)
+        g[k, 0], g[k, 1], g[k, 2], e[k] = r[0], r[1], r[2], r[3]
+        u[k, 0], u[k, 1], u[k, 2], b[k] = r[4], r[5], r[6], r[7]
+        a1[k, 0], a1[k, 1], a1[k, 2] = r[8], r[9], r[10]
+        a2[k, 0], a2[k, 1], a2[k, 2] = r[11], r[12], r[13]
+        v1[k] = w1 * w1 + (r[3] * sa) ** 2
+        v2[k] = w2 * w2 + (r[3] * sa) ** 2
+        q1 = r[0] * r[8] + r[1] * r[9] + r[2] * r[10]
+        q2 = r[0] * r[11] + r[1] * r[12] + r[2] * r[13]
+        rho[k] = q1 * q1 / v1[k] + q2 * q2 / v2[k]
     return g, e, u, b, v1, v2, rho, a1, a2
+
+
+@numba.njit(cache=True, parallel=True)
+def _energy_nb(P, U, A1, B, X, iv, dtv, inm, vdir, tube, w1, w2, rad, bg, sb, sdt, sa, first_end, last_end):
+    n = X.shape[0]
+    en = np.empty(n)
+    cb = np.empty(n)
+    for k in numba.prange(n):
+        r = _near1(P, U, A1, B, X[k, 0], X[k, 1], X[k, 2], first_end, last_end)
+        v1 = w1 * w1 + (r[3] * sa) ** 2
+        v2 = w2 * w2 + (r[3] * sa) ** 2
+        q1 = r[0] * r[8] + r[1] * r[9] + r[2] * r[10]
+        q2 = r[0] * r[11] + r[1] * r[12] + r[2] * r[13]
+        rho = q1 * q1 / v1 + q2 * q2 / v2
+        pr = np.exp(-0.5 * rho)
+        pred = np.log(bg + max(np.exp(r[7]) - bg, 0.0) * pr)
+        val = 0.5 * rho + 0.5 * np.log(v1 * v2) + 0.5 * ((np.log(max(iv[k], 1e-6)) - pred) / sb) ** 2
+        if tube[k]:
+            c = abs(vdir[k, 0] * r[4] + vdir[k, 1] * r[5] + vdir[k, 2] * r[6])
+            a = np.arccos(min(1.0, c)) / sa
+            val += 0.5 * a * a
+        if inm[k]:
+            gn = np.sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2])
+            val += 0.5 * ((dtv[k] - max(rad - gn, 0.0)) / sdt) ** 2
+        en[k] = val
+        cb[k] = np.log(max((iv[k] - bg) / pr + bg, 1e-6))
+    return en, cb
+
+
+def _chain(f, lo, hi):
+    hi = len(f["P"]) if hi is None else hi
+    if hi - lo < 2:
+        lo, hi = max(0, lo - 1), min(len(f["P"]), hi + 1)
+    sl = slice(lo, hi)
+    return (np.ascontiguousarray(f["P"][sl], np.float64), np.ascontiguousarray(f["U"][sl], np.float64),
+            np.ascontiguousarray(f["A1"][sl], np.float64), np.ascontiguousarray(f["B"][sl], np.float64),
+            lo == 0, hi == len(f["P"]))
+
+
+def _geometry(f, x, sa, lo=0, hi=None):
+    P, U, A1, B, fe, le = _chain(f, lo, hi)
+    return _geom_nb(P, U, A1, B, np.ascontiguousarray(x, np.float64), float(f["w1"]), float(f["w2"]), float(sa), fe, le)
 
 
 def _energy(f, ids, x, iv, dtv, inm, vdir, tube, bg, sp_, near=None, reach=0.0):
@@ -111,14 +196,10 @@ def _energy(f, ids, x, iv, dtv, inm, vdir, tube, bg, sp_, near=None, reach=0.0):
         dn = np.min(np.linalg.norm(f["P"][:, None, :] - near[None], axis=2), 1)
         k = np.flatnonzero(dn <= 2 * reach)
         lo, hi = int(k.min()), int(k.max()) + 1
-    g, e, u, b, v1, v2, rho, _, _ = _geometry(f, x[ids], sa, lo, hi)
-    pred = np.log(bg + np.maximum(np.exp(b) - bg, 0) * np.exp(-0.5 * rho))
-    en = 0.5 * rho + 0.5 * np.log(v1 * v2) + 0.5 * ((np.log(np.maximum(iv[ids], 1e-6)) - pred) / sb) ** 2
-    ang = np.arccos(np.minimum(1, np.abs(np.einsum("ij,ij->i", vdir[ids], u))))
-    en += np.where(tube[ids], 0.5 * (ang / sa) ** 2, 0)
-    en += np.where(inm[ids], 0.5 * ((dtv[ids] - np.maximum(rad - np.linalg.norm(g, axis=1), 0)) / sdt) ** 2, 0)
-    cb = np.log(np.maximum((iv[ids] - bg) / np.exp(-0.5 * rho) + bg, 1e-6))
-    return en, cb
+    P, U, A1, B, fe, le = _chain(f, lo, hi)
+    return _energy_nb(P, U, A1, B, np.ascontiguousarray(x[ids], np.float64), iv[ids].astype(np.float64), dtv[ids].astype(np.float64),
+                      inm[ids], np.ascontiguousarray(vdir[ids], np.float64), tube[ids], float(f["w1"]), float(f["w2"]), float(rad),
+                      float(bg), float(sb), float(sdt), float(sa), fe, le)
 
 
 def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct):
@@ -165,20 +246,31 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct):
     ent = [None] * len(fibs)
     tot = np.zeros(len(x))
 
+    rshape = np.array(region.shape)
+
     def score(j, near=None):
         f = fibs[j]
-        ids = np.unique(np.concatenate(tree.query_ball_point(f["P"] if near is None else near, REACH_UM + 2 * f["w1"] + STEP_UM))).astype(np.int64)
+        rr = REACH_UM + 2 * f["w1"] + STEP_UM
+        if near is None:
+            ids = np.unique(np.concatenate(tree.query_ball_point(f["P"], rr))).astype(np.int64)
+        else:
+            lo = np.maximum(np.floor((near.min(0) - rr) / sp).astype(np.int64), 0)
+            hi = np.minimum(np.ceil((near.max(0) + rr) / sp).astype(np.int64) + 1, rshape)
+            sub = idx[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]].ravel()
+            cand = sub[sub >= 0].astype(np.int64)
+            ids = cand[cKDTree(near).query(x[cand], distance_upper_bound=rr * 1.000001)[0] <= rr]
         if not len(ids):
             return
         en, cb = _energy(f, ids, x, iv, dtv, inm, vdir, tube, bg, (sb, sdt, sa, f["R"]), near, REACH_UM + 2 * f["w1"] + STEP_UM)
         if ent[j] is None:
             ent[j] = (ids, en, cb)
-            np.add.at(tot, ids, np.exp(-en))
+            tot[ids] += np.exp(-en)
             return
         oi, oe, ocb = ent[j]
-        keep = ~np.isin(oi, ids)
-        np.add.at(tot, oi[~keep], -np.exp(-oe[~keep]))
-        np.add.at(tot, ids, np.exp(-en))
+        k = np.minimum(np.searchsorted(ids, oi), len(ids) - 1)
+        keep = ids[k] != oi
+        tot[oi[~keep]] -= np.exp(-oe[~keep])
+        tot[ids] += np.exp(-en)
         ni = np.r_[oi[keep], ids]
         o = np.argsort(ni, kind="stable")
         ent[j] = (ni[o], np.r_[oe[keep], en][o], np.r_[ocb[keep], cb][o])
@@ -213,7 +305,7 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct):
 
     def drop(j):
         oi, oe, _ = ent[j]
-        np.add.at(tot, oi, -np.exp(-oe))
+        tot[oi] -= np.exp(-oe)
         ent[j] = None
 
     def orient(f, flip):
@@ -378,42 +470,143 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct):
     return pos, idx, win, pw.astype(np.float32), recs, [(owner.get(ka, ka), ka, kb, n) for ka, kb, n in joins]
 
 
+_IMAGES = {}
+
+
+def _init(handles):
+    for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[k] = "1"
+    numba.set_num_threads(1)
+    for k, h in handles.items():
+        _IMAGES[k] = open_worker_memmap(h)
+
+
+def _chunk(seg, img, seeds, core, halo, sp, p_label, p_grow, none_pct):
+    segh = np.asarray(seg[halo])
+    inner = tuple(slice(c.start - h.start, c.stop - h.start) for c, h in zip(core, halo))
+    out = []
+    for lbl in np.unique(segh[inner]):
+        if lbl == 0:
+            continue
+        m = segh == lbl
+        nz = np.argwhere(m)
+        box = tuple(slice(h.start + int(lo), h.start + int(hi) + 1) for h, lo, hi in zip(halo, nz.min(0), nz.max(0)))
+        own = np.asarray(seg[box]) == lbl
+        seedlab = np.where(own, np.asarray(seeds[box]), 0)
+        if not np.any(seedlab):
+            continue
+        own, region, t, v, bri, ex = _prepare(int(lbl), box, seg, img, sp)
+        pos, idx, win, pw, recs, joins = _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct)
+        del t, v, bri, ex
+        g = pos + np.array([b.start for b in box])
+        inc = np.all((g >= np.array([c.start for c in core])) & (g < np.array([c.stop for c in core])), 1)
+        fl = np.ravel_multi_index(tuple(g.T), seg.shape)
+        mk = inc & own[tuple(pos.T)]
+        cf = inc & (win > 0)
+        rr = [(k, fl[ei[inc[ei]]], val[inc[ei]]) for k, ei, val in recs]
+        out.append((int(lbl), fl[mk], win[mk].astype(np.int64), fl[cf], pw[cf], rr, [(int(ka), int(kb), int(n)) for _, ka, kb, n in joins]))
+    return out
+
+
+def _chunk_worker(task):
+    return _chunk(_IMAGES["seg"], _IMAGES["img"], _IMAGES["seed"], *task)
+
+
 def separate_elongated_cells(segmentation_mask, intensity_image, seed_mask, spacing, final, confidence, p_label, p_grow, none_pct):
     sp = np.asarray(spacing, float)
+    shape = segmentation_mask.shape
+    objs = ndimage.find_objects(np.asarray(segmentation_mask))
+    seeded = set()
+    joins = []
+    recs = {}
+    flat_final = final.reshape(-1)
+    flat_conf = confidence.reshape(-1)
+    if len(shape) == 3 and intensity_image is not None:
+        halo = [int(np.ceil((REACH_UM + SEED_UM) / q)) for q in sp]
+        chunk = [min(int(c), n) for c, n in zip(resource_budget.pinned("elongated_chunk_shape_3d"), shape)]
+        tasks = []
+        for z in range(0, shape[0], chunk[0]):
+            for y in range(0, shape[1], chunk[1]):
+                for x in range(0, shape[2], chunk[2]):
+                    core = (slice(z, min(z + chunk[0], shape[0])), slice(y, min(y + chunk[1], shape[1])), slice(x, min(x + chunk[2], shape[2])))
+                    hal = tuple(slice(max(0, c.start - h), min(n, c.stop + h)) for c, h, n in zip(core, halo, shape))
+                    if not np.any(np.asarray(segmentation_mask[core])) or not np.any(np.asarray(seed_mask[hal])):
+                        continue
+                    tasks.append((core, hal, sp, p_label, p_grow, none_pct))
+        budget = resource_budget.open_budget("step 4 elongated separation")
+        plan = budget.report(budget.plan_pinned(shape, "elongated_chunk_shape_3d", "elongated_chunk", overlap=max(halo), name="elongated chunk workers"))
+        handles = {"seg": worker_memmap_handle(segmentation_mask), "img": worker_memmap_handle(intensity_image), "seed": worker_memmap_handle(seed_mask)}
+        workers = max(1, min(int(plan.workers), len(tasks))) if all(handles.values()) and plan.fits else 1
+        pool = mp.Pool(processes=workers, initializer=_init, initargs=(handles,)) if workers > 1 else None
+        try:
+            results = pool.imap(_chunk_worker, tasks) if pool is not None else (_chunk(segmentation_mask, intensity_image, seed_mask, *t) for t in tasks)
+            for res in results:
+                resource_budget.check_cancelled()
+                for lbl, fm, sid, fc, pc, rr, jn in res:
+                    seeded.add(lbl)
+                    flat_final[fm] = sid
+                    flat_conf[fc] = np.maximum(flat_conf[fc], pc)
+                    for k, fi, val in rr:
+                        recs.setdefault(k, []).append((fi, val))
+                    joins.extend(jn)
+        finally:
+            if pool is not None:
+                pool.terminate()
+                pool.join()
+    best = {}
+    for ka, kb, n in joins:
+        key = (min(ka, kb), max(ka, kb))
+        best[key] = max(best.get(key, 0), n)
+    joins = [(ka, kb, n) for (ka, kb), n in sorted(best.items())]
+    top = int(np.asarray(seed_mask).max()) + 1
+    root = np.arange(top)
+
+    def find(i):
+        while root[i] != i:
+            root[i] = root[root[i]]
+            i = root[i]
+        return i
+
+    for ka, kb, _ in sorted(joins):
+        ra, rb = find(ka), find(kb)
+        if ra != rb:
+            root[max(ra, rb)] = min(ra, rb)
+    roots = np.array([find(i) for i in range(top)])
+    label = np.zeros(top, np.int64)
     nxt = 1
-    records = []
-    merged = []
-    for lbl, sl in enumerate(ndimage.find_objects(np.asarray(segmentation_mask)), 1):
+    for lbl, sl in enumerate(objs, 1):
         if sl is None:
             continue
-        own = np.asarray(segmentation_mask[sl]) == lbl
-        seedlab = np.where(own, np.asarray(seed_mask[sl]), 0)
         out = final[sl]
-        if own.ndim != 3 or intensity_image is None or not np.any(seedlab):
+        own = np.asarray(segmentation_mask[sl]) == lbl
+        if lbl not in seeded:
             out[own] = nxt
             nxt += 1
             continue
-        own, region, t, v, bri, ex = _prepare(lbl, sl, segmentation_mask, intensity_image, sp)
-        pos, idx, win, pw, recs, joins = _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct)
-        del t, v, bri, ex
-        top = max([int(win.max())] + [r[0] for r in recs])
-        new = np.zeros(top + 1, np.int64)
-        ks = np.unique([r[0] for r in recs] + [int(k) for k in np.unique(win[win > 0])])
-        new[ks] = np.arange(nxt, nxt + len(ks))
-        nxt += len(ks)
-        w = new[np.maximum(win[idx[own]], 0)]
+        sid = np.asarray(out)[own].astype(np.int64)
+        for r in np.unique(roots[sid[sid > 0]]):
+            label[r] = nxt
+            nxt += 1
+        w = np.where(sid > 0, label[roots[sid]], 0)
         if np.any(w == 0):
             w = np.where(w == 0, nxt, w)
             nxt += 1
         out[own] = w
-        cv = confidence[sl]
-        cv[region] = np.maximum(cv[region], np.where(win > 0, pw, 0))
-        base = np.array([s.start for s in sl])
-        for k, ei, val in recs:
-            if not len(ei):
-                continue
-            g = pos[ei] + base
-            records.append((int(new[k]), np.ravel_multi_index(tuple(g.T), final.shape).astype(np.uint32), val, np.r_[g.min(0), g.max(0) + 1].astype(np.int32)))
-        for k, ka, kb, n in joins:
-            merged.append((int(new[k]) if k < len(new) else 0, ka, kb, n))
-    return records, merged
+    grouped = {}
+    for k in sorted(recs):
+        lab = int(label[roots[k]])
+        if lab == 0:
+            continue
+        grouped.setdefault(lab, []).extend(recs[k])
+    out_records = []
+    for lab in sorted(grouped):
+        fi = np.concatenate([a for a, _ in grouped[lab]])
+        val = np.concatenate([b for _, b in grouped[lab]])
+        o = np.lexsort((-val.astype(np.int64), fi))
+        fi, val = fi[o], val[o]
+        keep = np.r_[True, fi[1:] != fi[:-1]]
+        fi, val = fi[keep], val[keep]
+        g = np.stack(np.unravel_index(fi, shape), 1)
+        out_records.append((lab, fi.astype(np.uint32), val, np.r_[g.min(0), g.max(0) + 1].astype(np.int32)))
+    merged = [(int(label[roots[ka]]), ka, kb, n) for ka, kb, n in sorted(joins)]
+    return out_records, merged

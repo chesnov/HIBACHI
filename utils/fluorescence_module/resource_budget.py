@@ -554,6 +554,14 @@ PINNED: Dict[str, Tuple[Any, str]] = {
         (1024, 1024),
         "As split_chunk_shape_3d, at rank 2.",
     ),
+    "elongated_chunk_shape_3d": (
+        (128, 256, 256),
+        "Step 4's elongated track scores, grows and joins fibres inside one "
+        "chunk plus a fixed physical halo, and calibrates its spreads and its "
+        "'none of these' level from the seeds that chunk sees. The chunk extent "
+        "therefore decides which evidence each decision rests on; two machines "
+        "with different chunk shapes would assign different fibres.",
+    ),
     "split_overlap": (
         64,
         "Same reason as split_chunk_shape_*, and it is the parameter that "
@@ -675,6 +683,14 @@ _COST: Dict[str, float] = {
     # normalised intensity and the landscape (8 x 5 = 40) = 53. The per-cell
     # crop cache is budgeted separately by the caller and is not counted here.
     "cell_separation_chunk": 72.0,
+    # One elongated step-4 chunk in flight, per voxel of the chunk including
+    # its halo. Measured peak of the whole-object version on its largest object
+    # (about 3.8 GB for a 60 M-voxel box) is about 63 bytes per box voxel: the
+    # padded float32 image and smoothed copy, the float32 mask distance and its
+    # copy, two Hessians' six float32 derivative fields over the search region
+    # (only one held at a time), the per-voxel evidence vectors and the sparse
+    # per-fibre energies. Rounded up.
+    "elongated_chunk": 64.0,
 }
 
 
