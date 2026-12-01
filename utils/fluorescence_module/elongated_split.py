@@ -5,6 +5,7 @@ import numba
 import numpy as np
 from scipy import ndimage
 from scipy.spatial import cKDTree
+from tqdm import tqdm
 
 try:
     from . import resource_budget
@@ -538,10 +539,12 @@ def separate_elongated_cells(segmentation_mask, intensity_image, seed_mask, spac
         handles = {"seg": worker_memmap_handle(segmentation_mask), "img": worker_memmap_handle(intensity_image), "seed": worker_memmap_handle(seed_mask)}
         workers = max(1, min(int(plan.workers), len(tasks))) if all(handles.values()) and plan.fits else 1
         pool = mp.Pool(processes=workers, initializer=_init, initargs=(handles,)) if workers > 1 else None
+        bar = tqdm(total=len(tasks), desc="Elongated chunks", unit="chunk", dynamic_ncols=True)
         try:
             results = pool.imap(_chunk_worker, tasks) if pool is not None else (_chunk(segmentation_mask, intensity_image, seed_mask, *t) for t in tasks)
             for res in results:
                 resource_budget.check_cancelled()
+                bar.update(1)
                 for lbl, fm, sid, fc, pc, rr, jn in res:
                     seeded.add(lbl)
                     flat_final[fm] = sid
@@ -549,7 +552,9 @@ def separate_elongated_cells(segmentation_mask, intensity_image, seed_mask, spac
                     for k, fi, val in rr:
                         recs.setdefault(k, []).append((fi, val))
                     joins.extend(jn)
+                bar.set_postfix(workers=workers, joins=len(joins))
         finally:
+            bar.close()
             if pool is not None:
                 pool.terminate()
                 pool.join()
