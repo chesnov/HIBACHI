@@ -29,6 +29,15 @@ source rather than assumed:
    flows into the manual dimension prompt, rather than defaulting to 1.0 and
    pretending the image is calibrated.
 
+   **Scale can legitimately be negative.** Leica writes a negative Length when
+   an axis was acquired in the reverse direction -- typically a Z-stack taken
+   top-to-bottom -- so readlif's scale comes out negative. The spacing is the
+   magnitude; the sign only says which way the planes run. Rejecting it as
+   uncalibrated sent such stacks to the manual prompt although the file states
+   their spacing (a user's LIF: 3 of 10 stacks with Z Length -3.2e-05 m). The
+   stored plane order is kept as is; the reversed axes are recorded on the
+   image's info (``reversed_axes``) rather than silently flipping the data.
+
 3. **A LIF acquisition can be a mosaic or a time series.** readlif exposes mosaic
    tiles individually -- it does not stitch them -- and HIBACHI has no time axis.
    Both are refused with a specific reason instead of silently importing tile 0
@@ -84,9 +93,9 @@ def _spacing_um_per_px(scale_value) -> Optional[float]:
         scale = float(scale_value)
     except (TypeError, ValueError):
         return None
-    if scale != scale or scale <= 0:          # NaN or non-positive
+    if scale != scale or scale == 0:          # NaN, or a single-pixel axis
         return None
-    spacing = 1.0 / scale
+    spacing = 1.0 / abs(scale)                # negative = reversed acquisition
     if spacing != spacing or spacing <= 0:
         return None
     return spacing
@@ -114,6 +123,10 @@ class LifImageInfo:
     um_z: Optional[float] = None
     usable: bool = True
     excluded_reason: str = ""
+    # Axes the file states were acquired in the reverse direction (negative
+    # Length). Their spacing is still the stated magnitude; the planes/rows are
+    # left in stored order.
+    reversed_axes: List[str] = field(default_factory=list)
 
     @property
     def is_3d(self) -> bool:
@@ -165,11 +178,20 @@ def _describe_image(idx: int, image: Any) -> LifImageInfo:
     except Exception:
         names = []
 
+    reversed_axes = []
+    for axis, value in zip("xyz", scale[:3]):
+        try:
+            if value is not None and float(value) < 0:
+                reversed_axes.append(axis)
+        except (TypeError, ValueError):
+            pass
+
     info = LifImageInfo(
         index=idx, name=str(getattr(image, "name", f"image_{idx}")),
         width=width, height=height, z_slices=z_slices, channels=channels,
         timepoints=timepoints, mosaic_tiles=tiles, channel_names=names,
         bit_depth=depth, um_x=um_x, um_y=um_y, um_z=um_z,
+        reversed_axes=reversed_axes,
     )
 
     # Refuse rather than import something misleading.
