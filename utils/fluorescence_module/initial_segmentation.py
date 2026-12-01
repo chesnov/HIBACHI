@@ -11,14 +11,24 @@ from typing import Tuple, List, Dict, Any, Optional, Sequence, Union, Generator
 import numpy as np
 import zarr
 
-try:
-    from ..high_level_gui.long_paths import zarr_store
-except ImportError:  # flat layout (tests, tools)
-    try:
-        from long_paths import zarr_store
-    except ImportError:
-        def zarr_store(path, read_only=False):
-            return path
+
+def zarr_store(path, read_only=False):
+    """What to give zarr / dask for the zarr folder at ``path``.
+
+    Results folders are Windows extended-length paths (``\\\\?\\C:\\...``, see
+    long_paths), and zarr 3 turns a path STRING into an fsspec store that
+    rewrites it as ``//?/C:/...`` -- invalid, because an extended path only works
+    with backslashes -- so the labels were written where they could not be read
+    back. An extended path therefore gets zarr's own LocalStore on a Windows
+    pathlib path, which keeps it intact; anything else is returned unchanged.
+    Kept here rather than imported, so it cannot silently fall back.
+    """
+    p = os.fspath(path)
+    if os.name == "nt" and p.startswith("\\\\?\\"):
+        from pathlib import Path
+        from zarr.storage import LocalStore
+        return LocalStore(Path(p), read_only=read_only)
+    return p
 import dask
 import dask.array as da
 import dask_image.ndmorph
