@@ -301,8 +301,8 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct):
     for f in fibs:
         P = f["P"]
         if len(P) >= 3:
-            along.append(dip(P[:-2], P[2:]))
-    one_core = float(np.percentile(np.concatenate(along), 100.0 - none_pct)) if along else 0.9
+            along.append(float(np.median(dip(P[:-2], P[2:]))))
+    one_core = float(np.percentile(along, 100.0 - none_pct)) if along else 0.9
 
     def drop(j):
         oi, oe, _ = ent[j]
@@ -356,6 +356,13 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct):
             samp = c + np.arange(tt.min(), tt.max() + 1e-9, STEP_UM)[:, None] * u
             ga = _geometry(fa, samp, sa)[0]
             gb = _geometry(fb, samp, sa)[0]
+            t0, t1 = tt.min() - STEP_UM, tt.max() + STEP_UM
+            ea = fa["P"][0] if np.linalg.norm(fa["P"][0] - c) <= np.linalg.norm(fa["P"][-1] - c) else fa["P"][-1]
+            eb = fb["P"][0] if np.linalg.norm(fb["P"][0] - c) <= np.linalg.norm(fb["P"][-1] - c) else fb["P"][-1]
+            if not (t0 <= (ea - c) @ u <= t1 and t0 <= (eb - c) @ u <= t1):
+                continue
+            if np.median(np.linalg.norm(ga - gb, axis=1)) > fa["w1"] + fb["w1"]:
+                continue
             if np.median(dip(samp - ga, samp - gb)) < one_core:
                 continue
             ia = int(np.argmin(np.linalg.norm(fa["P"] - c, axis=1)))
