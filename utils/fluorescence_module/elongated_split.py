@@ -203,7 +203,7 @@ def _energy(f, ids, x, iv, dtv, inm, vdir, tube, bg, sp_, near=None, reach=0.0):
                       float(bg), float(sb), float(sdt), float(sa), fe, le)
 
 
-def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct):
+def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, one_core, core_lo, core_hi, art_lo, art_hi):
     pos = np.argwhere(region)
     x = pos * sp
     idx = -np.ones(region.shape, np.int32)
@@ -297,12 +297,12 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct):
         prof = level((a[:, None, :] + np.linspace(0, 1, 15)[None, :, None] * (b - a)[:, None, :]).reshape(-1, 3)).reshape(len(a), 15)
         return prof.min(1) / np.maximum(np.minimum(prof[:, 0], prof[:, -1]), 1e-12)
 
-    along = []
-    for f in fibs:
-        P = f["P"]
-        if len(P) >= 3:
-            along.append(float(np.median(dip(P[:-2], P[2:]))))
-    one_core = float(np.percentile(along, 100.0 - none_pct)) if along else 0.9
+    face = np.asarray(region.shape) * sp
+
+    def artificial(e):
+        near_lo = art_lo & (e < 2 * sp)
+        near_hi = art_hi & (e > face - 2 * sp)
+        return bool(np.any(near_lo | near_hi))
 
     def drop(j):
         oi, oe, _ = ent[j]
@@ -352,6 +352,8 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct):
             u = ua.mean(0)
             u /= max(np.linalg.norm(u), 1e-12)
             c = xt.mean(0)
+            if np.any(c < core_lo) or np.any(c >= core_hi):
+                continue
             tt = (xt - c) @ u
             samp = c + np.arange(tt.min(), tt.max() + 1e-9, STEP_UM)[:, None] * u
             ga = _geometry(fa, samp, sa)[0]
@@ -360,6 +362,8 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct):
             ea = fa["P"][0] if np.linalg.norm(fa["P"][0] - c) <= np.linalg.norm(fa["P"][-1] - c) else fa["P"][-1]
             eb = fb["P"][0] if np.linalg.norm(fb["P"][0] - c) <= np.linalg.norm(fb["P"][-1] - c) else fb["P"][-1]
             if not (t0 <= (ea - c) @ u <= t1 and t0 <= (eb - c) @ u <= t1):
+                continue
+            if artificial(ea) or artificial(eb):
                 continue
             if np.median(np.linalg.norm(ga - gb, axis=1)) > fa["w1"] + fb["w1"]:
                 continue
@@ -478,6 +482,38 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct):
     return pos, idx, win, pw.astype(np.float32), recs, [(owner.get(ka, ka), ka, kb, n) for ka, kb, n in joins]
 
 
+def _one_core(img, seeds, sp, none_pct):
+    sig = np.asarray(SIGMA_UM) / sp
+    pad = np.ceil(4 * sig).astype(int)
+    meds = []
+    for k, sl in enumerate(ndimage.find_objects(np.asarray(seeds)), 1):
+        if sl is None:
+            continue
+        lo = np.array([max(0, s.start - p) for s, p in zip(sl, pad)])
+        hi = np.array([min(n, s.stop + p) for s, p, n in zip(sl, pad, seeds.shape)])
+        box = tuple(slice(a, b) for a, b in zip(lo, hi))
+        m = np.asarray(seeds[box]) == k
+        pts = np.argwhere(m)
+        if len(pts) < 3:
+            continue
+        sm = ndimage.gaussian_filter(np.asarray(img[box], np.float32), sig)
+        xk = pts * sp
+        c = xk.mean(0)
+        u = np.linalg.svd(xk - c, full_matrices=False)[2][0]
+        s_ = (xk - c) @ u
+        n = int(np.ceil(np.ptp(s_) / NODE_UM)) + 1
+        if n < 3:
+            continue
+        P = c + np.linspace(s_.min(), s_.max(), n)[:, None] * u
+        a, b = P[:-2], P[2:]
+        seg_pts = (a[:, None, :] + np.linspace(0, 1, 15)[None, :, None] * (b - a)[:, None, :]).reshape(-1, 3)
+        v = np.clip(np.round(seg_pts / sp).astype(np.int64), 0, np.array(sm.shape) - 1)
+        prof = sm[v[:, 0], v[:, 1], v[:, 2]].reshape(len(a), 15)
+        d = prof.min(1) / np.maximum(np.minimum(prof[:, 0], prof[:, -1]), 1e-12)
+        meds.append(float(np.median(d)))
+    return float(np.percentile(meds, 100.0 - none_pct)) if meds else 0.9
+
+
 _IMAGES = {}
 
 
@@ -489,7 +525,7 @@ def _init(handles):
         _IMAGES[k] = open_worker_memmap(h)
 
 
-def _chunk(seg, img, seeds, core, halo, sp, p_label, p_grow, none_pct):
+def _chunk(seg, img, seeds, core, halo, sp, p_label, p_grow, none_pct, one_core):
     segh = np.asarray(seg[halo])
     inner = tuple(slice(c.start - h.start, c.stop - h.start) for c, h in zip(core, halo))
     out = []
@@ -504,7 +540,12 @@ def _chunk(seg, img, seeds, core, halo, sp, p_label, p_grow, none_pct):
         if not np.any(seedlab):
             continue
         own, region, t, v, bri, ex = _prepare(int(lbl), box, seg, img, sp)
-        pos, idx, win, pw, recs, joins = _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct)
+        b0 = np.array([b.start for b in box])
+        core_lo = (np.array([c.start for c in core]) - b0) * sp
+        core_hi = (np.array([c.stop for c in core]) - b0) * sp
+        art_lo = np.array([b.start == h.start and h.start > 0 for b, h in zip(box, halo)])
+        art_hi = np.array([b.stop == h.stop and h.stop < n for b, h, n in zip(box, halo, seg.shape)])
+        pos, idx, win, pw, recs, joins = _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, one_core, core_lo, core_hi, art_lo, art_hi)
         del t, v, bri, ex
         g = pos + np.array([b.start for b in box])
         inc = np.all((g >= np.array([c.start for c in core])) & (g < np.array([c.stop for c in core])), 1)
@@ -541,6 +582,8 @@ def separate_elongated_cells(segmentation_mask, intensity_image, seed_mask, spac
                     if not np.any(np.asarray(segmentation_mask[core])) or not np.any(np.asarray(seed_mask[hal])):
                         continue
                     tasks.append((core, hal, sp, p_label, p_grow, none_pct))
+        one_core = _one_core(intensity_image, seed_mask, sp, none_pct)
+        tasks = [t + (one_core,) for t in tasks]
         budget = resource_budget.open_budget("step 4 elongated separation")
         plan = budget.report(budget.plan_pinned(shape, "elongated_chunk_shape_3d", "elongated_chunk", overlap=max(halo), name="elongated chunk workers"))
         handles = {"seg": worker_memmap_handle(segmentation_mask), "img": worker_memmap_handle(intensity_image), "seed": worker_memmap_handle(seed_mask)}
