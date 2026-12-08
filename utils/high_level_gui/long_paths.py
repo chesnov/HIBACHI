@@ -82,6 +82,23 @@ def plain(path: str) -> str:
     return _plain_nt(os.fspath(path))
 
 
+def zarr_store(path: str, read_only: bool = False):
+    """What to give zarr / dask for the zarr folder at ``path``.
+
+    zarr 3 turns a path STRING into an fsspec store, which rewrites
+    ``\\\\?\\C:\\...`` as ``//?/C:/...``; an extended-length path is only valid with
+    backslashes, so the store then cannot find (or silently misplaces) its
+    files. For an extended path this returns zarr's own LocalStore on a Windows
+    pathlib path, which keeps it intact. Anything else is returned unchanged,
+    so behaviour off Windows, and for ordinary paths, is exactly as before.
+    """
+    if not path or not (_is_windows() and os.fspath(path).startswith(_PREFIX)):
+        return path
+    from pathlib import Path
+    from zarr.storage import LocalStore
+    return LocalStore(Path(os.fspath(path)), read_only=read_only)
+
+
 def glob_in(folder: str, pattern: str) -> List[str]:
     """Paths below ``folder`` matching ``pattern`` (which may contain path
     separators, e.g. ``"*/name"``), joined onto ``folder`` as given. Matching
