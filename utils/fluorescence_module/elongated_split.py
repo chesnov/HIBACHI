@@ -207,7 +207,7 @@ def _energy(f, ids, x, iv, dtv, inm, vdir, tube, gdir, bg, sp_, near=None, reach
                       float(f["w1"]), float(f["w2"]), float(rad), float(bg), float(sb), float(sdt), float(sa), float(sg), fe, le)
 
 
-def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, one_core, core_lo, core_hi, art_lo, art_hi):
+def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, one_core, core_lo, core_hi, art_lo, art_hi, imports=()):
     pos = np.argwhere(region)
     x = pos * sp
     idx = -np.ones(region.shape, np.int32)
@@ -221,10 +221,14 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, on
     tube = t > 0
     bg = ex["bg"]
     fibs = _models(seedlab, idx, x, iv, ex["h"], vdir)
+    nat = len(fibs)
+    for c in imports:
+        fibs.append({"k": c["k"], "nd": np.zeros(0, np.int64), "P": c["P"].copy(), "U": c["U"].copy(), "A1": c["A1"].copy(), "B": c["B"].copy(),
+                     "w1": c["w1"], "w2": c["w2"], "R": c["R"], "grow": [True, True], "members": list(c["members"])})
     tree = cKDTree(x)
     cnt = np.zeros(len(x), np.int32)
     who = np.full(len(x), -1, np.int64)
-    for j, f in enumerate(fibs):
+    for j, f in enumerate(fibs[:nat]):
         P, u = f["P"], f["U"][0]
         ids = np.unique(np.concatenate(tree.query_ball_point(P, 2 * f["w1"] + NODE_UM))).astype(np.int64)
         if not len(ids):
@@ -237,7 +241,7 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, on
         who[m] = j
     cal = np.flatnonzero(cnt == 1)
     rb, rm, ra, rg = [], [], [], []
-    for j, f in enumerate(fibs):
+    for j, f in enumerate(fibs[:nat]):
         f["R"] = float(np.median(dtv[f["nd"]]))
         ids = cal[who[cal] == j]
         if not len(ids):
@@ -489,7 +493,9 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, on
         recs.append((f["k"], ei[keep], np.round(p[keep] * 255).astype(np.uint8)))
     win = np.where(pw >= p_label, win, 0)
     owner = {m: f["k"] for j, f in enumerate(fibs) if ent[j] is not None for m in f["members"]}
-    return pos, idx, win, pw.astype(np.float32), recs, [(owner.get(ka, ka), ka, kb, n) for ka, kb, n in joins]
+    courses = [{"k": f["k"], "members": list(f["members"]), "P": f["P"], "U": f["U"], "A1": f["A1"], "B": f["B"], "w1": f["w1"], "w2": f["w2"], "R": f["R"]}
+               for j, f in enumerate(fibs) if ent[j] is not None]
+    return pos, idx, win, pw.astype(np.float32), recs, [(owner.get(ka, ka), ka, kb, n) for ka, kb, n in joins], courses
 
 
 def _one_core(img, seeds, sp, none_pct):
@@ -535,7 +541,7 @@ def _init(handles):
         _IMAGES[k] = open_worker_memmap(h)
 
 
-def _chunk(seg, img, seeds, core, halo, sp, p_label, p_grow, none_pct, one_core):
+def _chunk(seg, img, seeds, core, halo, sp, p_label, p_grow, none_pct, one_core, imports=None):
     segh = np.asarray(seg[halo])
     inner = tuple(slice(c.start - h.start, c.stop - h.start) for c, h in zip(core, halo))
     out = []
@@ -547,15 +553,23 @@ def _chunk(seg, img, seeds, core, halo, sp, p_label, p_grow, none_pct, one_core)
         box = tuple(slice(h.start + int(lo), h.start + int(hi) + 1) for h, lo, hi in zip(halo, nz.min(0), nz.max(0)))
         own = np.asarray(seg[box]) == lbl
         seedlab = np.where(own, np.asarray(seeds[box]), 0)
-        if not np.any(seedlab):
+        b0 = np.array([b.start for b in box])
+        native = set(np.unique(seedlab[seedlab > 0]).tolist())
+        size = np.array([b.stop - b.start for b in box]) * sp
+        imp = []
+        for c in (imports or {}).get(int(lbl), []):
+            P = c["P"] - b0 * sp
+            if native & set(c["members"]) or not np.any(np.all((P >= 0) & (P < size), 1)):
+                continue
+            imp.append(dict(c, P=P))
+        if not native and not imp:
             continue
         own, region, t, v, bri, ex = _prepare(int(lbl), box, seg, img, sp)
-        b0 = np.array([b.start for b in box])
         core_lo = (np.array([c.start for c in core]) - b0) * sp
         core_hi = (np.array([c.stop for c in core]) - b0) * sp
         art_lo = np.array([b.start == h.start and h.start > 0 for b, h in zip(box, halo)])
         art_hi = np.array([b.stop == h.stop and h.stop < n for b, h, n in zip(box, halo, seg.shape)])
-        pos, idx, win, pw, recs, joins = _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, one_core, core_lo, core_hi, art_lo, art_hi)
+        pos, idx, win, pw, recs, joins, courses = _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, one_core, core_lo, core_hi, art_lo, art_hi, imp)
         del t, v, bri, ex
         g = pos + np.array([b.start for b in box])
         inc = np.all((g >= np.array([c.start for c in core])) & (g < np.array([c.stop for c in core])), 1)
@@ -563,7 +577,8 @@ def _chunk(seg, img, seeds, core, halo, sp, p_label, p_grow, none_pct, one_core)
         mk = inc & own[tuple(pos.T)]
         cf = inc & (win > 0)
         rr = [(k, fl[ei[inc[ei]]], val[inc[ei]]) for k, ei, val in recs]
-        out.append((int(lbl), fl[mk], win[mk].astype(np.int64), fl[cf], pw[cf], rr, [(int(ka), int(kb), int(n)) for _, ka, kb, n in joins]))
+        out.append((int(lbl), fl[mk], win[mk].astype(np.int64), fl[cf], pw[cf], rr, [(int(ka), int(kb), int(n)) for _, ka, kb, n in joins],
+                    [dict(c, P=c["P"] + b0 * sp) for c in courses]))
     return out
 
 
@@ -599,35 +614,67 @@ def separate_elongated_cells(segmentation_mask, intensity_image, seed_mask, spac
         handles = {"seg": worker_memmap_handle(segmentation_mask), "img": worker_memmap_handle(intensity_image), "seed": worker_memmap_handle(seed_mask)}
         workers = max(1, min(int(plan.workers), len(tasks))) if all(handles.values()) and plan.fits else 1
         pool = mp.get_context("spawn").Pool(processes=workers, initializer=_init, initargs=(handles,)) if workers > 1 else None
-        bar = tqdm(total=len(tasks), desc="Elongated chunks", unit="chunk", dynamic_ncols=True)
+
+        def run(batch, desc):
+            out = []
+            bar = tqdm(total=len(batch), desc=desc, unit="chunk", dynamic_ncols=True)
+            try:
+                it = pool.imap(_chunk_worker, batch) if pool is not None else None
+                for t in batch:
+                    resource_budget.check_cancelled()
+                    if it is None:
+                        res = _chunk(segmentation_mask, intensity_image, seed_mask, *t)
+                    else:
+                        while True:
+                            try:
+                                res = it.next(timeout=1.0)
+                                break
+                            except mp.TimeoutError:
+                                resource_budget.check_cancelled()
+                    out.append(res)
+                    bar.update(1)
+                    bar.set_postfix(workers=workers, joins=sum(len(e[6]) for r in out for e in r))
+            finally:
+                bar.close()
+            return out
+
         try:
-            it = pool.imap(_chunk_worker, tasks) if pool is not None else None
-            for t in tasks:
-                resource_budget.check_cancelled()
-                if it is None:
-                    res = _chunk(segmentation_mask, intensity_image, seed_mask, *t)
-                else:
-                    while True:
-                        try:
-                            res = it.next(timeout=1.0)
-                            break
-                        except mp.TimeoutError:
-                            resource_budget.check_cancelled()
-                bar.update(1)
-                for lbl, fm, sid, fc, pc, rr, jn in res:
-                    seeded.add(lbl)
-                    flat_final[fm] = sid
-                    if flat_conf is not None:
-                        flat_conf[fc] = np.maximum(flat_conf[fc], pc)
-                    for k, fi, val in rr:
-                        recs.setdefault(k, []).append((fi, val))
-                    joins.extend(jn)
-                bar.set_postfix(workers=workers, joins=len(joins))
+            results = run(tasks, "Elongated chunks")
+            given = []
+            for ci, task in enumerate(tasks):
+                lo = np.array([h.start for h in task[1]]) * sp
+                hi = np.array([h.stop for h in task[1]]) * sp
+                imports, taken = {}, {}
+                for cj, res in enumerate(results):
+                    if cj == ci:
+                        continue
+                    for e in res:
+                        for c in e[7]:
+                            if not np.any(np.all((c["P"] >= lo) & (c["P"] < hi), 1)):
+                                continue
+                            seen = taken.setdefault(e[0], set())
+                            if seen & set(c["members"]):
+                                continue
+                            seen.update(c["members"])
+                            imports.setdefault(e[0], []).append(c)
+                if imports:
+                    given.append((ci, imports))
+            if given:
+                for (ci, _), res in zip(given, run([tasks[ci] + (imp,) for ci, imp in given], "Elongated chunks (hand-over)")):
+                    results[ci] = res
         finally:
-            bar.close()
             if pool is not None:
                 pool.terminate()
                 pool.join()
+        for res in results:
+            for lbl, fm, sid, fc, pc, rr, jn, _ in res:
+                seeded.add(lbl)
+                flat_final[fm] = sid
+                if flat_conf is not None:
+                    flat_conf[fc] = np.maximum(flat_conf[fc], pc)
+                for k, fi, val in rr:
+                    recs.setdefault(k, []).append((fi, val))
+                joins.extend(jn)
     best = {}
     for ka, kb, n in joins:
         key = (min(ka, kb), max(ka, kb))
