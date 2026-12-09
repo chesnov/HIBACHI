@@ -149,7 +149,7 @@ def _geom_nb(P, U, A1, B, X, w1, w2, sa, first_end, last_end):
 
 
 @numba.njit(cache=True, parallel=True)
-def _energy_nb(P, U, A1, B, X, iv, dtv, inm, vdir, tube, w1, w2, rad, bg, sb, sdt, sa, first_end, last_end):
+def _energy_nb(P, U, A1, B, X, iv, dtv, inm, vdir, tube, gdir, w1, w2, rad, bg, sb, sdt, sa, sg, first_end, last_end):
     n = X.shape[0]
     en = np.empty(n)
     cb = np.empty(n)
@@ -167,8 +167,12 @@ def _energy_nb(P, U, A1, B, X, iv, dtv, inm, vdir, tube, w1, w2, rad, bg, sb, sd
             c = abs(vdir[k, 0] * r[4] + vdir[k, 1] * r[5] + vdir[k, 2] * r[6])
             a = np.arccos(min(1.0, c)) / sa
             val += 0.5 * a * a
+        gn = np.sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2])
+        if gn > 1e-9:
+            c = -(gdir[k, 0] * r[0] + gdir[k, 1] * r[1] + gdir[k, 2] * r[2]) / gn
+            a = np.arccos(min(1.0, max(-1.0, c))) / sg
+            val += (1.0 - pr) * 0.5 * a * a
         if inm[k]:
-            gn = np.sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2])
             val += 0.5 * ((dtv[k] - max(rad - gn, 0.0)) / sdt) ** 2
         en[k] = val
         cb[k] = np.log(max((iv[k] - bg) / pr + bg, 1e-6))
@@ -190,8 +194,8 @@ def _geometry(f, x, sa, lo=0, hi=None):
     return _geom_nb(P, U, A1, B, np.ascontiguousarray(x, np.float64), float(f["w1"]), float(f["w2"]), float(sa), fe, le)
 
 
-def _energy(f, ids, x, iv, dtv, inm, vdir, tube, bg, sp_, near=None, reach=0.0):
-    sb, sdt, sa, rad = sp_
+def _energy(f, ids, x, iv, dtv, inm, vdir, tube, gdir, bg, sp_, near=None, reach=0.0):
+    sb, sdt, sa, sg, rad = sp_
     lo, hi = 0, len(f["P"])
     if near is not None:
         dn = np.min(np.linalg.norm(f["P"][:, None, :] - near[None], axis=2), 1)
@@ -199,8 +203,8 @@ def _energy(f, ids, x, iv, dtv, inm, vdir, tube, bg, sp_, near=None, reach=0.0):
         lo, hi = int(k.min()), int(k.max()) + 1
     P, U, A1, B, fe, le = _chain(f, lo, hi)
     return _energy_nb(P, U, A1, B, np.ascontiguousarray(x[ids], np.float64), iv[ids].astype(np.float64), dtv[ids].astype(np.float64),
-                      inm[ids], np.ascontiguousarray(vdir[ids], np.float64), tube[ids], float(f["w1"]), float(f["w2"]), float(rad),
-                      float(bg), float(sb), float(sdt), float(sa), fe, le)
+                      inm[ids], np.ascontiguousarray(vdir[ids], np.float64), tube[ids], np.ascontiguousarray(gdir[ids], np.float64),
+                      float(f["w1"]), float(f["w2"]), float(rad), float(bg), float(sb), float(sdt), float(sa), float(sg), fe, le)
 
 
 def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, one_core, core_lo, core_hi, art_lo, art_hi):
@@ -212,6 +216,8 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, on
     dtv = ex["dt"]
     inm = own[region]
     vdir = _phys(v[:, :, 0])
+    gdir = ex["grad"].astype(np.float64)
+    gdir /= np.maximum(np.linalg.norm(gdir, axis=1, keepdims=True), 1e-12)
     tube = t > 0
     bg = ex["bg"]
     fibs = _models(seedlab, idx, x, iv, ex["h"], vdir)
@@ -230,7 +236,7 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, on
         cnt[m] += 1
         who[m] = j
     cal = np.flatnonzero(cnt == 1)
-    rb, rm, ra = [], [], []
+    rb, rm, ra, rg = [], [], [], []
     for j, f in enumerate(fibs):
         f["R"] = float(np.median(dtv[f["nd"]]))
         ids = cal[who[cal] == j]
@@ -241,9 +247,13 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, on
         im = inm[ids]
         rm.append((dtv[ids] - np.maximum(f["R"] - np.linalg.norm(g, axis=1), 0))[im])
         ra.append(np.arccos(np.minimum(1, np.abs(np.einsum("ij,ij->i", vdir[ids], u))))[tube[ids]])
+        gl = np.linalg.norm(g, axis=1)
+        off = (gl > 1e-9) & (rho >= 2 * np.log(2))
+        rg.append(np.arccos(np.clip(-np.einsum("ij,ij->i", gdir[ids][off], g[off]) / gl[off], -1, 1)))
     sb = max(float(np.median(np.abs(np.concatenate(rb)))) / 0.6745, 1e-3) if rb else 0.35
     sdt = max(float(np.median(np.abs(np.concatenate(rm)))) / 0.6745, 1e-3) if rm else 0.25
     sa = max(float(np.median(np.concatenate(ra))) / 0.6745, 1e-3) if ra else 0.45
+    sg = max(float(np.median(np.concatenate(rg))) / 0.6745, 1e-3) if rg and len(np.concatenate(rg)) else 0.6
     ent = [None] * len(fibs)
     tot = np.zeros(len(x))
 
@@ -262,7 +272,7 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, on
             ids = cand[cKDTree(near).query(x[cand], distance_upper_bound=rr * 1.000001)[0] <= rr]
         if not len(ids):
             return
-        en, cb = _energy(f, ids, x, iv, dtv, inm, vdir, tube, bg, (sb, sdt, sa, f["R"]), near, REACH_UM + 2 * f["w1"] + STEP_UM)
+        en, cb = _energy(f, ids, x, iv, dtv, inm, vdir, tube, gdir, bg, (sb, sdt, sa, sg, f["R"]), near, REACH_UM + 2 * f["w1"] + STEP_UM)
         if ent[j] is None:
             ent[j] = (ids, en, cb)
             tot[ids] += np.exp(-en)
@@ -569,7 +579,7 @@ def separate_elongated_cells(segmentation_mask, intensity_image, seed_mask, spac
     joins = []
     recs = {}
     flat_final = final.reshape(-1)
-    flat_conf = confidence.reshape(-1)
+    flat_conf = confidence.reshape(-1) if confidence is not None else None
     if len(shape) == 3 and intensity_image is not None:
         halo = [int(np.ceil((REACH_UM + SEED_UM) / q)) for q in sp]
         chunk = [min(int(c), n) for c, n in zip(resource_budget.pinned("elongated_chunk_shape_3d"), shape)]
@@ -607,7 +617,8 @@ def separate_elongated_cells(segmentation_mask, intensity_image, seed_mask, spac
                 for lbl, fm, sid, fc, pc, rr, jn in res:
                     seeded.add(lbl)
                     flat_final[fm] = sid
-                    flat_conf[fc] = np.maximum(flat_conf[fc], pc)
+                    if flat_conf is not None:
+                        flat_conf[fc] = np.maximum(flat_conf[fc], pc)
                     for k, fi, val in rr:
                         recs.setdefault(k, []).append((fi, val))
                     joins.extend(jn)

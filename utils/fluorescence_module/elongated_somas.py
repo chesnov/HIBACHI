@@ -131,7 +131,8 @@ def _prepare(lbl, box, segmentation_mask, intensity_image, sp):
     v = np.where(use[:, None, None], vi, vm)
     del ti, vi, tm, vm, use
     bri = np.log(np.maximum(sm[region], 1e-6)).astype(np.float32)
-    return own, region, t, v, bri, {"h": hi, "dt": dtp[region], "bg": bg}
+    grad = np.stack([np.gradient(sm, sp[i], axis=i)[region] if sm.shape[i] > 1 else np.zeros(int(region.sum()), np.float32) for i in range(3)], 1).astype(np.float32)
+    return own, region, t, v, bri, {"h": hi, "dt": dtp[region], "bg": bg, "grad": grad}
 
 
 def _elongated_label_candidates(lbl, sl, segmentation_mask, intensity_image, params):

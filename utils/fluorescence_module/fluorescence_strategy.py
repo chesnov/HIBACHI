@@ -162,15 +162,15 @@ class FluorescenceStrategy(ProcessingStrategy):
         ("trimmed_segmentation", "trimmed_segmentation_{p}.dat",
          "trimmed_segmentation*.dat"),
         ("cell_bodies", "cell_bodies.dat", "cell_bodies*.dat"),
-        # Elongated mode only: each seeded voxel's confidence score in [0, 1],
-        # float32 at the image's shape. For review; nothing downstream reads it.
+        # No longer written or shown (it was a review aid nothing read). Kept
+        # registered so re-running step 3 deletes copies left by older runs.
         ("soma_confidence", "soma_confidence.dat", "soma_confidence*.dat"),
         ("final_segmentation", "final_segmentation_{p}.dat",
          "final_segmentation*.dat"),
-        # Elongated mode only (step 4): each voxel's confidence for its fibre,
-        # float32 at the image's shape, and one sparse record per fibre (flat
-        # voxel index, uint8 value, bounding box). For review and for steps
-        # that can use overlapping fibres; the label volume is unchanged.
+        # Elongated mode only (step 4): one sparse record per fibre (flat voxel
+        # index, uint8 probability, bounding box) and the joins. The full-size
+        # fibre_confidence volume is no longer written or shown; it stays
+        # registered so re-running step 4 deletes copies left by older runs.
         ("fibre_confidence", "fibre_confidence.dat", "fibre_confidence*.dat"),
         ("fibre_records", "fibre_records.npz", "fibre_records*.npz"),
         ("skeleton_array", "skeleton_array_{p}.dat", "skeleton_array*.dat"),
@@ -194,8 +194,8 @@ class FluorescenceStrategy(ProcessingStrategy):
     STEP_LAYERS = {
         1: ("Raw Intermediate Segmentation",),
         2: ("Trimmed Intermediate Segmentation", "Edge Mask"),
-        3: ("Cell bodies", "Soma confidence"),
-        4: ("Final segmentation", "Fibre confidence"),
+        3: ("Cell bodies",),
+        4: ("Final segmentation",),
         5: ("Skeletons", "Neighbor Connections"),
     }
 
@@ -641,8 +641,6 @@ class FluorescenceStrategy(ProcessingStrategy):
 
             soma_shape = str(params.get("soma_shape", "compact") or "compact")
             confidence_path = files.get("soma_confidence")
-            confidence_tmp = (os.path.join(self.temp_dir, "soma_confidence_tmp.mmp")
-                              if soma_shape == "elongated" and confidence_path else None)
             cell_bodies = extract_soma_masks(
                 trimmed_labels_memmap, image_stack, self.spacing_checked,
                 min_fragment_size=int(_require(params, "min_fragment_size", int)),
@@ -669,9 +667,6 @@ class FluorescenceStrategy(ProcessingStrategy):
                 # such key and must behave exactly as it did. "compact" is that
                 # behaviour.
                 soma_shape=soma_shape,
-                # Elongated mode writes each seeded voxel's confidence here; it
-                # is copied to the `soma_confidence` artifact below.
-                confidence_output_path=confidence_tmp,
                 # Where the result memmap is written before being copied to
                 # `cell_bodies_path`. This used to be passed as
                 # `temp_root_path`, which `extract_soma_masks` has no parameter
@@ -696,12 +691,9 @@ class FluorescenceStrategy(ProcessingStrategy):
                 self._close_memmap(cb_memmap)
                 del cell_bodies
 
-            # The confidence heatmap (elongated mode). Any other mode removes an
-            # old one, so the viewer never shows a heatmap of an earlier run.
-            if confidence_tmp and os.path.exists(confidence_tmp):
-                copy_artifact(confidence_tmp, confidence_path)
-                os.remove(confidence_tmp)
-            elif confidence_path and os.path.exists(confidence_path):
+            # The confidence heatmap is no longer produced; remove one an
+            # older run left behind.
+            if confidence_path and os.path.exists(confidence_path):
                 os.remove(confidence_path)
 
             if viewer is not None:
@@ -808,18 +800,18 @@ class FluorescenceStrategy(ProcessingStrategy):
                 # and assignment rest on the same evidence.
                 final_memmap = open_artifact_for_writing(
                     final_seg_path, np.int32, self.image_shape)
-                conf_memmap = open_artifact_for_writing(
-                    files["fibre_confidence"], np.float32, self.image_shape)
+                stale = files.get("fibre_confidence")
+                if stale and os.path.exists(stale):
+                    os.remove(stale)
                 # `params.get`: the three are neutral_default in the reference,
                 # so a project set up before they existed keeps these values.
                 records, merged = separate_elongated_cells(
                     trimmed_labels_memmap, image_stack, cell_bodies_ref,
-                    self.spacing_checked, final_memmap, conf_memmap,
+                    self.spacing_checked, final_memmap, None,
                     p_label=float(params.get("elongated_assign_probability", 0.5)),
                     p_grow=float(params.get("elongated_grow_probability", 0.9)),
                     none_pct=float(params.get("elongated_none_percentile", 99.0)))
                 final_memmap.flush()
-                conf_memmap.flush()
                 np.savez(
                     files["fibre_records"],
                     ids=np.array([r[0] for r in records], np.int32),
@@ -833,16 +825,10 @@ class FluorescenceStrategy(ProcessingStrategy):
                     merges=np.array(merged, np.int64).reshape(-1, 4),
                 )
                 self._close_memmap(final_memmap)
-                self._close_memmap(conf_memmap)
                 if viewer is not None:
                     self._add_layer_safely(viewer, np.memmap(
                         final_seg_path, dtype=np.int32, mode='r',
                         shape=self.image_shape), "Final segmentation")
-                    self._add_layer_safely(viewer, np.memmap(
-                        files["fibre_confidence"], dtype=np.float32, mode='r',
-                        shape=self.image_shape), "Fibre confidence",
-                        layer_type='image', colormap='inferno',
-                        contrast_limits=[0.0, 1.0])
                 return True
 
             final_separated_cells = separate_multi_soma_cells(
@@ -1174,18 +1160,8 @@ class FluorescenceStrategy(ProcessingStrategy):
             )
         if checkpoint_step >= 3:
             load_and_add("cell_bodies", "Cell bodies")
-            # Elongated mode's per-voxel confidence (0 = unsure or not analysed,
-            # 1 = certain); absent for the other modes and for older runs.
-            load_and_add(
-                "soma_confidence", "Soma confidence", dtype=np.float32,
-                layer_type='image', colormap='inferno', contrast_limits=[0.0, 1.0],
-            )
         if checkpoint_step >= 4:
             load_and_add("final_segmentation", "Final segmentation")
-            load_and_add(
-                "fibre_confidence", "Fibre confidence", dtype=np.float32,
-                layer_type='image', colormap='inferno', contrast_limits=[0.0, 1.0],
-            )
         if checkpoint_step >= 5:
             path = files.get("skeleton_array")
             if path and os.path.exists(path):
