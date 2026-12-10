@@ -465,32 +465,49 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, co
     pw = np.zeros(len(x))
     m = ff == lab[vv]
     pw[vv[m]] = pp[m]
-    bounds = []
     l3 = -np.ones(region.shape, np.int64)
     l3[region] = lab
-    b3 = np.zeros(region.shape)
-    b3[region] = iv
+    d3 = np.zeros(region.shape + (3,))
+    d3[region] = vdir
     sh = l3.shape
+    lo_v = np.floor(core_lo / sp).astype(np.int64)
+    hi_v = np.ceil(core_hi / sp).astype(np.int64)
+    bl, bm, bd = [], [], []
     for k in range(13):
         dz, dy, dx = offs26[k]
-        a1 = l3[max(0, -dz):sh[0] - max(0, dz), max(0, -dy):sh[1] - max(0, dy), max(0, -dx):sh[2] - max(0, dx)]
-        a2 = l3[max(0, dz):sh[0] + min(0, dz), max(0, dy):sh[1] + min(0, dy), max(0, dx):sh[2] + min(0, dx)]
-        c1 = b3[max(0, -dz):sh[0] - max(0, dz), max(0, -dy):sh[1] - max(0, dy), max(0, -dx):sh[2] - max(0, dx)]
-        c2 = b3[max(0, dz):sh[0] + min(0, dz), max(0, dy):sh[1] + min(0, dy), max(0, dx):sh[2] + min(0, dx)]
+        s1 = (slice(max(0, -dz), sh[0] - max(0, dz)), slice(max(0, -dy), sh[1] - max(0, dy)), slice(max(0, -dx), sh[2] - max(0, dx)))
+        s2 = (slice(max(0, dz), sh[0] + min(0, dz)), slice(max(0, dy), sh[1] + min(0, dy)), slice(max(0, dx), sh[2] + min(0, dx)))
+        a1, a2 = l3[s1], l3[s2]
         m = (a1 >= 0) & (a2 >= 0) & (a1 != a2)
-        bounds.append(np.stack([np.minimum(a1[m], a2[m]), np.maximum(a1[m], a2[m]), (c1[m] + c2[m]) / 2], 1))
-    bounds = np.concatenate(bounds) if bounds else np.zeros((0, 3))
+        if not m.any():
+            continue
+        p1 = np.argwhere(m) + np.array([s1[0].start, s1[1].start, s1[2].start])
+        inside = np.all((p1 >= lo_v) & (p1 < hi_v), 1)
+        e1, e2 = d3[s1][m], d3[s2][m]
+        bl.append(np.stack([np.minimum(a1[m], a2[m]), np.maximum(a1[m], a2[m])], 1)[inside])
+        bm.append(((p1 + 0.5 * offs26[k]) * sp)[inside])
+        bd.append((e1 + e2 * np.sign(np.sum(e1 * e2, 1))[:, None])[inside])
     bstat = []
-    if len(bounds):
-        key = bounds[:, 0].astype(np.int64) * (len(fibs) + 1) + bounds[:, 1].astype(np.int64)
-        uk, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
-        sb_ = np.bincount(inv, weights=bounds[:, 2])
-        for q, kk in enumerate(uk):
-            ja, jb = int(kk // (len(fibs) + 1)), int(kk % (len(fibs) + 1))
-            fa, fb = fibs[ja], fibs[jb]
-            bstat.append((fa["k"], fb["k"], int(cnt[q]), float(sb_[q] / cnt[q] / max(np.exp(np.median(fa["B"])), np.exp(np.median(fb["B"])))),
-                          float(np.pi * min(fa["w1"] * fa["w2"], fb["w1"] * fb["w2"]) / float(np.prod(sp)))))
     joins = []
+    if bl and sum(len(q) for q in bl):
+        bl, bm, bd = np.concatenate(bl), np.concatenate(bm), np.concatenate(bd)
+        key = bl[:, 0] * (len(fibs) + 1) + bl[:, 1]
+        o = np.argsort(key, kind="stable")
+        key, bm, bd = key[o], bm[o], bd[o]
+        cut = np.flatnonzero(np.r_[True, key[1:] != key[:-1], True])
+        for q0, q1 in zip(cut[:-1], cut[1:]):
+            ja, jb = int(key[q0] // (len(fibs) + 1)), int(key[q0] % (len(fibs) + 1))
+            if q1 - q0 < 4:
+                continue
+            dd = bd[q0:q1]
+            dd = dd * np.sign(dd @ dd[0])[:, None]
+            dm = dd.sum(0)
+            dm /= max(np.linalg.norm(dm), 1e-12)
+            ev = np.linalg.eigh(np.cov((bm[q0:q1] - bm[q0:q1].mean(0)).T))[1]
+            thin, longest = abs(ev[:, 0] @ dm), abs(ev[:, 2] @ dm)
+            bstat.append((fibs[ja]["k"], fibs[jb]["k"], int(q1 - q0), float(thin), float(longest)))
+            if thin > longest:
+                joins.append((fibs[ja]["k"], fibs[jb]["k"], int(q1 - q0)))
     owner = {m: f["k"] for j, f in enumerate(fibs) if ent[j] is not None for m in f["members"]}
     courses = [{"k": f["k"], "members": list(f["members"]), "P": f["P"], "U": f["U"], "A1": f["A1"], "B": f["B"], "w1": f["w1"], "w2": f["w2"], "R": f["R"]}
                for j, f in enumerate(fibs) if ent[j] is not None]
