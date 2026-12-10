@@ -1,3 +1,4 @@
+import heapq
 import multiprocessing as mp
 import os
 
@@ -179,6 +180,48 @@ def _energy_nb(P, U, A1, B, X, iv, dtv, inm, vdir, tube, gdir, w1, w2, rad, bg, 
     return en, cb
 
 
+@numba.njit(cache=True)
+def _grow_regions(idx, pos, offs, vptr, vfib, vp, seed_vox, seed_fib, p_label):
+    n = pos.shape[0]
+    lab = -np.ones(n, np.int64)
+    heap = [(0.0, np.int64(0), np.int64(0))]
+    heap.pop()
+    for i in range(seed_vox.shape[0]):
+        v = seed_vox[i]
+        if lab[v] < 0:
+            lab[v] = seed_fib[i]
+    for v in range(n):
+        if lab[v] < 0:
+            continue
+        j = lab[v]
+        for k in range(offs.shape[0]):
+            z, y, x = pos[v, 0] + offs[k, 0], pos[v, 1] + offs[k, 1], pos[v, 2] + offs[k, 2]
+            if z < 0 or y < 0 or x < 0 or z >= idx.shape[0] or y >= idx.shape[1] or x >= idx.shape[2]:
+                continue
+            u = idx[z, y, x]
+            if u < 0 or lab[u] >= 0:
+                continue
+            for e in range(vptr[u], vptr[u + 1]):
+                if vfib[e] == j and vp[e] >= p_label:
+                    heapq.heappush(heap, (-vp[e], np.int64(u), j))
+    while len(heap):
+        _, u, j = heapq.heappop(heap)
+        if lab[u] >= 0:
+            continue
+        lab[u] = j
+        for k in range(offs.shape[0]):
+            z, y, x = pos[u, 0] + offs[k, 0], pos[u, 1] + offs[k, 1], pos[u, 2] + offs[k, 2]
+            if z < 0 or y < 0 or x < 0 or z >= idx.shape[0] or y >= idx.shape[1] or x >= idx.shape[2]:
+                continue
+            w = idx[z, y, x]
+            if w < 0 or lab[w] >= 0:
+                continue
+            for e in range(vptr[w], vptr[w + 1]):
+                if vfib[e] == j and vp[e] >= p_label:
+                    heapq.heappush(heap, (-vp[e], np.int64(w), j))
+    return lab
+
+
 def _chain(f, lo, hi):
     hi = len(f["P"]) if hi is None else hi
     if hi - lo < 2:
@@ -207,7 +250,7 @@ def _energy(f, ids, x, iv, dtv, inm, vdir, tube, gdir, bg, sp_, near=None, reach
                       float(f["w1"]), float(f["w2"]), float(rad), float(bg), float(sb), float(sdt), float(sa), float(sg), fe, le)
 
 
-def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, one_core, core_lo, core_hi, art_lo, art_hi, imports=()):
+def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, core_lo, core_hi, imports=()):
     pos = np.argwhere(region)
     x = pos * sp
     idx = -np.ones(region.shape, np.int32)
@@ -300,95 +343,6 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, on
     e0 = float(np.percentile(best[cal][ok], none_pct)) if ok.any() else 10.0
     z0 = np.exp(-e0)
     back = max(1, int(round(SEED_UM / NODE_UM)))
-    shape = np.array(region.shape)
-
-    def level(pts):
-        v = np.clip(np.round(pts / sp).astype(np.int64), 0, shape - 1)
-        k = idx[v[:, 0], v[:, 1], v[:, 2]]
-        return np.where(k >= 0, iv[np.maximum(k, 0)], bg)
-
-    def dip(a, b):
-        prof = level((a[:, None, :] + np.linspace(0, 1, 15)[None, :, None] * (b - a)[:, None, :]).reshape(-1, 3)).reshape(len(a), 15)
-        return prof.min(1) / np.maximum(np.minimum(prof[:, 0], prof[:, -1]), 1e-12)
-
-    face = np.asarray(region.shape) * sp
-
-    def artificial(e):
-        near_lo = art_lo & (e < 2 * sp)
-        near_hi = art_hi & (e > face - 2 * sp)
-        return bool(np.any(near_lo | near_hi))
-
-    def drop(j):
-        oi, oe, _ = ent[j]
-        tot[oi] -= np.exp(-oe)
-        ent[j] = None
-
-    def orient(f, flip):
-        if flip:
-            return f["P"][::-1], -f["U"][::-1], f["A1"][::-1], f["B"][::-1]
-        return f["P"], f["U"], f["A1"], f["B"]
-
-    def ties():
-        vs, js, ps = [], [], []
-        for j in range(len(fibs)):
-            if ent[j] is None:
-                continue
-            ei, ee, _ = ent[j]
-            p = np.exp(-ee) / (tot[ei] + z0)
-            m = p >= 0.05
-            vs.append(ei[m])
-            js.append(np.full(int(m.sum()), j))
-            ps.append(p[m])
-        if not vs:
-            return []
-        v, jj, pp = np.concatenate(vs), np.concatenate(js), np.concatenate(ps)
-        o = np.lexsort((-pp, v))
-        v, jj, pp = v[o], jj[o], pp[o]
-        i1 = np.flatnonzero(np.r_[True, v[1:] != v[:-1]])
-        i2 = np.minimum(i1 + 1, len(v) - 1)
-        ok = (i2 > i1) & (v[i2] == v[i1])
-        tie = ok & (pp[i1] + pp[i2] >= p_grow) & (pp[i1] < p_grow)
-        a, b, tv = np.minimum(jj[i1], jj[i2])[tie], np.maximum(jj[i1], jj[i2])[tie], v[i1][tie]
-        if not len(tv):
-            return []
-        key = a * len(fibs) + b
-        uk, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
-        out, used = [], set()
-        for q in np.argsort(-cnt, kind="stable"):
-            if cnt[q] < 3:
-                break
-            ja, jb = int(uk[q] // len(fibs)), int(uk[q] % len(fibs))
-            if ja in used or jb in used:
-                continue
-            xt = x[tv[inv == q]]
-            fa, fb = fibs[ja], fibs[jb]
-            _, _, ua, _, _, _, _, _, _ = _geometry(fa, xt, sa)
-            u = ua.mean(0)
-            u /= max(np.linalg.norm(u), 1e-12)
-            c = xt.mean(0)
-            if np.any(c < core_lo) or np.any(c >= core_hi):
-                continue
-            tt = (xt - c) @ u
-            samp = c + np.arange(tt.min(), tt.max() + 1e-9, STEP_UM)[:, None] * u
-            ga = _geometry(fa, samp, sa)[0]
-            gb = _geometry(fb, samp, sa)[0]
-            t0, t1 = tt.min() - STEP_UM, tt.max() + STEP_UM
-            ea = fa["P"][0] if np.linalg.norm(fa["P"][0] - c) <= np.linalg.norm(fa["P"][-1] - c) else fa["P"][-1]
-            eb = fb["P"][0] if np.linalg.norm(fb["P"][0] - c) <= np.linalg.norm(fb["P"][-1] - c) else fb["P"][-1]
-            if not (t0 <= (ea - c) @ u <= t1 and t0 <= (eb - c) @ u <= t1):
-                continue
-            if artificial(ea) or artificial(eb):
-                continue
-            if np.median(np.linalg.norm(ga - gb, axis=1)) > fa["w1"] + fb["w1"]:
-                continue
-            if np.median(dip(samp - ga, samp - gb)) < one_core:
-                continue
-            ia = int(np.argmin(np.linalg.norm(fa["P"] - c, axis=1)))
-            ib = int(np.argmin(np.linalg.norm(fb["P"] - c, axis=1)))
-            used.update((ja, jb))
-            out.append((ja, ia, jb, ib, int(cnt[q])))
-        return out
-
     def grow():
         rounds = 0
         while rounds < 200:
@@ -422,6 +376,21 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, on
                         continue
                     wgt = iv[c]
                     newp = (x[c] * wgt[:, None]).sum(0) / wgt.sum()
+                    cs = np.sort(np.asarray(tree.query_ball_point(newp, f["w1"] + STEP_UM), np.int64))
+                    if len(cs):
+                        d = x[cs] - newp
+                        al = d @ out
+                        lat = np.linalg.norm(d - np.outer(al, out), axis=1)
+                        m = (np.abs(al) <= 0.5 * STEP_UM) & (lat <= f["w1"])
+                        cs, lat = cs[m], lat[m]
+                    if not len(cs):
+                        f["grow"][end] = False
+                        continue
+                    top = int(np.argmax(iv[cs]))
+                    if lat[top] > f["w1"] - float(np.max(sp)):
+                        f["grow"][end] = False
+                        continue
+                    newp = x[cs[top]]
                     if np.linalg.norm(newp - ep) < 0.25 * STEP_UM:
                         f["grow"][end] = False
                         continue
@@ -451,83 +420,81 @@ def _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, on
             for j, pts in grown.items():
                 score(j, np.array(pts))
 
-    joins = []
     grow()
-    while True:
-        pairs = ties()
-        if not pairs:
-            break
-        for ja, ia, jb, ib, n in pairs:
-            fa, fb = fibs[ja], fibs[jb]
-            ra = ia >= len(fa["P"]) - 1 - ia
-            rb = ib <= len(fb["P"]) - 1 - ib
-            pa, ua, aa, ba = orient(fa, not ra)
-            pb, ub, ab, bb = orient(fb, not rb)
-            ka = ia if ra else len(fa["P"]) - 1 - ia
-            kb = ib if rb else len(fb["P"]) - 1 - ib
-            pa, ua, aa, ba = pa[:ka + 1], ua[:ka + 1], aa[:ka + 1], ba[:ka + 1]
-            pb, ub, ab, bb = pb[kb + 1:], ub[kb + 1:], ab[kb + 1:], bb[kb + 1:]
-            if len(pa) + len(pb) < 2:
-                pa, ua, aa, ba = orient(fa, not ra)
-            joins.append((fa["k"], fb["k"], n))
-            fa["P"], fa["U"], fa["A1"], fa["B"] = np.vstack([pa, pb]), np.vstack([ua, ub]), np.vstack([aa, ab]), np.r_[ba, bb]
-            fa["w1"], fa["w2"], fa["R"] = (fa["w1"] + fb["w1"]) / 2, (fa["w2"] + fb["w2"]) / 2, (fa["R"] + fb["R"]) / 2
-            fa["members"] += fb["members"]
-            fa["grow"] = [True, True]
-            drop(ja)
-            drop(jb)
-            score(ja)
-        grow()
-    win = np.full(len(x), -1, np.int64)
-    pw = np.zeros(len(x))
     recs = []
+    vv, ff, pp = [], [], []
     for j, f in enumerate(fibs):
         if ent[j] is None:
             continue
         ei, ee, _ = ent[j]
         p = np.exp(-ee) / (tot[ei] + z0)
-        m = p > pw[ei]
-        pw[ei[m]] = p[m]
-        win[ei[m]] = f["k"]
         keep = p >= 1.0 / 255
         recs.append((f["k"], ei[keep], np.round(p[keep] * 255).astype(np.uint8)))
-    win = np.where(pw >= p_label, win, 0)
+        m = p >= p_label
+        vv.append(ei[m])
+        ff.append(np.full(int(m.sum()), j, np.int64))
+        pp.append(p[m])
+    vv = np.concatenate(vv) if vv else np.zeros(0, np.int64)
+    ff = np.concatenate(ff) if ff else np.zeros(0, np.int64)
+    pp = np.concatenate(pp) if pp else np.zeros(0)
+    o = np.lexsort((ff, vv))
+    vv, ff, pp = vv[o], ff[o], pp[o]
+    vptr = np.r_[0, np.cumsum(np.bincount(vv, minlength=len(x)))].astype(np.int64)
+    sv, sf = [], []
+    for j, f in enumerate(fibs):
+        if ent[j] is None:
+            continue
+        if len(f["nd"]):
+            sv.append(f["nd"])
+            sf.append(np.full(len(f["nd"]), j, np.int64))
+        else:
+            q = np.unique(tree.query(f["P"])[1]).astype(np.int64)
+            e = np.searchsorted(ent[j][0], q)
+            e = np.minimum(e, len(ent[j][0]) - 1)
+            hit = ent[j][0][e] == q
+            pq = np.exp(-ent[j][1][e]) / (tot[q] + z0)
+            q = q[hit & (pq >= p_label)]
+            sv.append(q)
+            sf.append(np.full(len(q), j, np.int64))
+    sv = np.concatenate(sv) if sv else np.zeros(0, np.int64)
+    sf = np.concatenate(sf) if sf else np.zeros(0, np.int64)
+    offs26 = np.array([(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1) if (a, b, c) != (0, 0, 0)], np.int64)
+    lab = _grow_regions(idx, pos.astype(np.int64), offs26, vptr, ff, pp, sv, sf, float(p_label))
+    ks = np.array([f["k"] for f in fibs] + [0], np.int64)
+    win = ks[np.where(lab >= 0, lab, len(fibs))]
+    pw = np.zeros(len(x))
+    m = ff == lab[vv]
+    pw[vv[m]] = pp[m]
+    bounds = []
+    l3 = -np.ones(region.shape, np.int64)
+    l3[region] = lab
+    b3 = np.zeros(region.shape)
+    b3[region] = iv
+    sh = l3.shape
+    for k in range(13):
+        dz, dy, dx = offs26[k]
+        a1 = l3[max(0, -dz):sh[0] - max(0, dz), max(0, -dy):sh[1] - max(0, dy), max(0, -dx):sh[2] - max(0, dx)]
+        a2 = l3[max(0, dz):sh[0] + min(0, dz), max(0, dy):sh[1] + min(0, dy), max(0, dx):sh[2] + min(0, dx)]
+        c1 = b3[max(0, -dz):sh[0] - max(0, dz), max(0, -dy):sh[1] - max(0, dy), max(0, -dx):sh[2] - max(0, dx)]
+        c2 = b3[max(0, dz):sh[0] + min(0, dz), max(0, dy):sh[1] + min(0, dy), max(0, dx):sh[2] + min(0, dx)]
+        m = (a1 >= 0) & (a2 >= 0) & (a1 != a2)
+        bounds.append(np.stack([np.minimum(a1[m], a2[m]), np.maximum(a1[m], a2[m]), (c1[m] + c2[m]) / 2], 1))
+    bounds = np.concatenate(bounds) if bounds else np.zeros((0, 3))
+    bstat = []
+    if len(bounds):
+        key = bounds[:, 0].astype(np.int64) * (len(fibs) + 1) + bounds[:, 1].astype(np.int64)
+        uk, inv, cnt = np.unique(key, return_inverse=True, return_counts=True)
+        sb_ = np.bincount(inv, weights=bounds[:, 2])
+        for q, kk in enumerate(uk):
+            ja, jb = int(kk // (len(fibs) + 1)), int(kk % (len(fibs) + 1))
+            fa, fb = fibs[ja], fibs[jb]
+            bstat.append((fa["k"], fb["k"], int(cnt[q]), float(sb_[q] / cnt[q] / max(np.exp(np.median(fa["B"])), np.exp(np.median(fb["B"])))),
+                          float(np.pi * min(fa["w1"] * fa["w2"], fb["w1"] * fb["w2"]) / float(np.prod(sp)))))
+    joins = []
     owner = {m: f["k"] for j, f in enumerate(fibs) if ent[j] is not None for m in f["members"]}
     courses = [{"k": f["k"], "members": list(f["members"]), "P": f["P"], "U": f["U"], "A1": f["A1"], "B": f["B"], "w1": f["w1"], "w2": f["w2"], "R": f["R"]}
                for j, f in enumerate(fibs) if ent[j] is not None]
-    return pos, idx, win, pw.astype(np.float32), recs, [(owner.get(ka, ka), ka, kb, n) for ka, kb, n in joins], courses
-
-
-def _one_core(img, seeds, sp, none_pct):
-    sig = np.asarray(SIGMA_UM) / sp
-    pad = np.ceil(4 * sig).astype(int)
-    meds = []
-    for k, sl in enumerate(ndimage.find_objects(np.asarray(seeds)), 1):
-        if sl is None:
-            continue
-        lo = np.array([max(0, s.start - p) for s, p in zip(sl, pad)])
-        hi = np.array([min(n, s.stop + p) for s, p, n in zip(sl, pad, seeds.shape)])
-        box = tuple(slice(a, b) for a, b in zip(lo, hi))
-        m = np.asarray(seeds[box]) == k
-        pts = np.argwhere(m)
-        if len(pts) < 3:
-            continue
-        sm = ndimage.gaussian_filter(np.asarray(img[box], np.float32), sig)
-        xk = pts * sp
-        c = xk.mean(0)
-        u = np.linalg.svd(xk - c, full_matrices=False)[2][0]
-        s_ = (xk - c) @ u
-        n = int(np.ceil(np.ptp(s_) / NODE_UM)) + 1
-        if n < 3:
-            continue
-        P = c + np.linspace(s_.min(), s_.max(), n)[:, None] * u
-        a, b = P[:-2], P[2:]
-        seg_pts = (a[:, None, :] + np.linspace(0, 1, 15)[None, :, None] * (b - a)[:, None, :]).reshape(-1, 3)
-        v = np.clip(np.round(seg_pts / sp).astype(np.int64), 0, np.array(sm.shape) - 1)
-        prof = sm[v[:, 0], v[:, 1], v[:, 2]].reshape(len(a), 15)
-        d = prof.min(1) / np.maximum(np.minimum(prof[:, 0], prof[:, -1]), 1e-12)
-        meds.append(float(np.median(d)))
-    return float(np.percentile(meds, 100.0 - none_pct)) if meds else 0.9
+    return pos, idx, win, pw.astype(np.float32), recs, [(owner.get(ka, ka), ka, kb, n) for ka, kb, n in joins], courses, bstat
 
 
 _IMAGES = {}
@@ -541,7 +508,7 @@ def _init(handles):
         _IMAGES[k] = open_worker_memmap(h)
 
 
-def _chunk(seg, img, seeds, core, halo, sp, p_label, p_grow, none_pct, one_core, imports=None):
+def _chunk(seg, img, seeds, core, halo, sp, p_label, p_grow, none_pct, imports=None):
     segh = np.asarray(seg[halo])
     inner = tuple(slice(c.start - h.start, c.stop - h.start) for c, h in zip(core, halo))
     out = []
@@ -567,9 +534,7 @@ def _chunk(seg, img, seeds, core, halo, sp, p_label, p_grow, none_pct, one_core,
         own, region, t, v, bri, ex = _prepare(int(lbl), box, seg, img, sp)
         core_lo = (np.array([c.start for c in core]) - b0) * sp
         core_hi = (np.array([c.stop for c in core]) - b0) * sp
-        art_lo = np.array([b.start == h.start and h.start > 0 for b, h in zip(box, halo)])
-        art_hi = np.array([b.stop == h.stop and h.stop < n for b, h, n in zip(box, halo, seg.shape)])
-        pos, idx, win, pw, recs, joins, courses = _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, one_core, core_lo, core_hi, art_lo, art_hi, imp)
+        pos, idx, win, pw, recs, joins, courses, bstat = _vote(seedlab, own, region, t, v, bri, ex, sp, p_label, p_grow, none_pct, core_lo, core_hi, imp)
         del t, v, bri, ex
         g = pos + np.array([b.start for b in box])
         inc = np.all((g >= np.array([c.start for c in core])) & (g < np.array([c.stop for c in core])), 1)
@@ -578,7 +543,7 @@ def _chunk(seg, img, seeds, core, halo, sp, p_label, p_grow, none_pct, one_core,
         cf = inc & (win > 0)
         rr = [(k, fl[ei[inc[ei]]], val[inc[ei]]) for k, ei, val in recs]
         out.append((int(lbl), fl[mk], win[mk].astype(np.int64), fl[cf], pw[cf], rr, [(int(ka), int(kb), int(n)) for _, ka, kb, n in joins],
-                    [dict(c, P=c["P"] + b0 * sp) for c in courses]))
+                    [dict(c, P=c["P"] + b0 * sp) for c in courses], bstat))
     return out
 
 
@@ -607,8 +572,6 @@ def separate_elongated_cells(segmentation_mask, intensity_image, seed_mask, spac
                     if not np.any(np.asarray(segmentation_mask[core])) or not np.any(np.asarray(seed_mask[hal])):
                         continue
                     tasks.append((core, hal, sp, p_label, p_grow, none_pct))
-        one_core = _one_core(intensity_image, seed_mask, sp, none_pct)
-        tasks = [t + (one_core,) for t in tasks]
         budget = resource_budget.open_budget("step 4 elongated separation")
         plan = budget.report(budget.plan_pinned(shape, "elongated_chunk_shape_3d", "elongated_chunk", overlap=max(halo), name="elongated chunk workers"))
         handles = {"seg": worker_memmap_handle(segmentation_mask), "img": worker_memmap_handle(intensity_image), "seed": worker_memmap_handle(seed_mask)}
@@ -667,7 +630,7 @@ def separate_elongated_cells(segmentation_mask, intensity_image, seed_mask, spac
                 pool.terminate()
                 pool.join()
         for res in results:
-            for lbl, fm, sid, fc, pc, rr, jn, _ in res:
+            for lbl, fm, sid, fc, pc, rr, jn, _, _ in res:
                 seeded.add(lbl)
                 flat_final[fm] = sid
                 if flat_conf is not None:
