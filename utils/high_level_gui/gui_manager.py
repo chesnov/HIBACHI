@@ -639,6 +639,7 @@ class DynamicGUIManager(QObject):
         self.log_widget: Optional[QTextEdit] = None
         self._init_persistent_log()
         self._init_label_filter()
+        self._init_scale_bar()
 
         # Project Paths
         self.inputdir = os.path.dirname(self.file_loc)
@@ -715,6 +716,21 @@ class DynamicGUIManager(QObject):
         self.viewer.window.add_dock_widget(
             self.log_widget, area="right", name="Process Log"
         )
+
+    def _init_scale_bar(self) -> None:
+        """Adds 'Scale Bar...' to the Layers menu: a fixed-length white scale bar
+        for figures, drawn on the screen so it survives rotation and panning."""
+        try:
+            from .scale_bar import install_scale_bar_menu
+            install_scale_bar_menu(self.viewer, self._um_per_world_unit)
+        except Exception as e:  # a missing view helper must never stop the app
+            print(f"Scale bar unavailable: {e}")
+
+    def _um_per_world_unit(self) -> float:
+        """Micrometres per napari world unit for the layers `_layer_scale`
+        produces: in 3D one world unit is one XY pixel (z is scaled by the voxel
+        ratio), in 2D layers are scaled in micrometres."""
+        return float(self.spacing[2]) if self.image_stack.ndim == 3 else 1.0
 
     def _init_label_filter(self) -> None:
         """Adds 'Label Filter...' to the Layers menu: a small floating window that
